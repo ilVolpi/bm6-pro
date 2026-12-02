@@ -1,0 +1,17 @@
+{
+  "domain": "bm6_pro",
+  "name": "BM6 Pro Battery Monitor",
+  "version": "0.4.0",
+  "codeowners": ["@ilVolpi"],
+  "config_flow": true,
+  "documentation": "https://github.com/ilVolpi/bm6-pro",
+  "issue_tracker": "https://github.com/ilVolpi/bm6-pro/issues",
+  "iot_class": "local_polling",
+  "dependencies": ["bluetooth_adapters", "recorder"],
+  "requirements": ["bleak-retry-connector>=3.4.0"],
+  "bluetooth": [
+    {
+      "local_name": "BM6*"
+    }
+  ]
+}
