@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
 
       - name: Run Hassfest
         uses: home-assistant/actions/hassfest@master
@@ -29,7 +31,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-
+        with:
+          ref: ${{ github.ref }}
+          
       - name: Run HACS Validation
         uses: hacs/action@main
         with:
