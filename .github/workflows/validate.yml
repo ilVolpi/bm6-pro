@@ -12,15 +12,16 @@ on:
   schedule:
     - cron: "0 0 * * 0"
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   hassfest:
     name: Hassfest
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.ref }}
+        uses: actions/checkout@v7
 
       - name: Run Hassfest
         uses: home-assistant/actions/hassfest@master
@@ -30,10 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ github.ref }}
-          
+        uses: actions/checkout@v7
+
       - name: Run HACS Validation
         uses: hacs/action@main
         with:
