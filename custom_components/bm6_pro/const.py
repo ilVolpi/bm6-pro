@@ -1,0 +1,66 @@
+"""Constants for the BM6 Pro Battery Monitor integration by Alessandro Volpi (@ilVolpi)."""
+
+DOMAIN = "bm6_pro"
+
+# GATT Service & Characteristics
+UUID_SERVICE = "0000fff0-0000-1000-8000-00805f9b34fb"
+UUID_CHAR_WRITE = "0000fff3-0000-1000-8000-00805f9b34fb"
+UUID_CHAR_NOTIFY = "0000fff4-0000-1000-8000-00805f9b34fb"
+
+# AES-128-ECB Key
+BM6_AES_KEY = bytes(
+    [108, 101, 97, 103, 101, 110, 100, 255, 254, 48, 49, 48, 48, 48, 48, 57]
+)
+
+# Configuration & Options keys
+CONF_MAC = "mac"
+CONF_NAME = "name"
+CONF_BATTERY_TYPE = "battery_type"
+CONF_SOC_MODE = "soc_mode"
+CONF_CUSTOM_V_100 = "custom_v_100"
+CONF_CUSTOM_V_0 = "custom_v_0"
+CONF_SCAN_INTERVAL = "scan_interval"
+CONF_AWAY_TIMEOUT = "away_timeout"
+CONF_OFFLINE_MODE = "offline_mode"
+CONF_HISTORY_SYNC = "history_sync"
+CONF_MAX_CONCURRENT_BLE = "max_concurrent_ble"
+
+# Defaults
+DEFAULT_SCAN_INTERVAL = 60      # 60s quasi real-time polling
+DEFAULT_AWAY_TIMEOUT = 180      # 3 minutes without BLE presence -> away
+DEFAULT_HISTORY_SYNC = True
+DEFAULT_MAX_CONCURRENT_BLE = 2  # Safe default (works with single dongle & ESP32 proxies; up to 3)
+DEFAULT_CUSTOM_V_100 = 12.89
+DEFAULT_CUSTOM_V_0 = 11.90
+
+# Battery types (matching original BM6 app profiles)
+BATTERY_TYPE_LEAD_ACID = "lead_acid"
+BATTERY_TYPE_AGM = "agm"
+BATTERY_TYPE_EFB = "efb"
+BATTERY_TYPE_GEL = "gel"
+BATTERY_TYPE_LITHIUM = "lithium"
+BATTERY_TYPE_CUSTOM = "custom"
+DEFAULT_BATTERY_TYPE = BATTERY_TYPE_AGM
+
+# SoC calculation modes (matching original BM6 app radio buttons)
+SOC_MODE_DEVICE = "device_algorithm"
+SOC_MODE_VOLTAGE = "voltage_curve"
+DEFAULT_SOC_MODE = SOC_MODE_DEVICE
+
+# Chemistry voltage tables (100% -> 0% resting voltage) & sulfation/undervoltage thresholds (@ 25 °C)
+BATTERY_PROFILES = {
+    BATTERY_TYPE_LEAD_ACID: {"v100": 12.70, "v0": 11.80, "sulfation": 12.25, "charging": 13.20, "temp_comp": True},
+    BATTERY_TYPE_AGM:       {"v100": 12.85, "v0": 11.90, "sulfation": 12.40, "charging": 13.25, "temp_comp": True},
+    BATTERY_TYPE_EFB:       {"v100": 12.78, "v0": 11.85, "sulfation": 12.30, "charging": 13.22, "temp_comp": True},
+    BATTERY_TYPE_GEL:       {"v100": 12.85, "v0": 11.90, "sulfation": 12.40, "charging": 13.25, "temp_comp": True},
+    BATTERY_TYPE_LITHIUM:   {"v100": 13.40, "v0": 12.00, "sulfation": 12.80, "charging": 13.65, "temp_comp": False},
+    BATTERY_TYPE_CUSTOM:    {"v100": 12.89, "v0": 11.90, "sulfation": 12.35, "charging": 13.25, "temp_comp": True},
+}
+
+OFFLINE_MODE_HOLD = "hold_last"
+OFFLINE_MODE_UNAVAILABLE = "unavailable"
+DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
+
+# Flash history step (1 sample every 120 seconds)
+HISTORY_STEP_SECONDS = 120
+HISTORY_MAX_RECORDS = 150

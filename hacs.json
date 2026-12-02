@@ -1,1 +1,5 @@
-{ "name": "BM6 Pro Battery Monitor" }
+{
+  "name": "BM6 Pro Battery Monitor",
+  "homeassistant": "2024.6.0",
+  "render_readme": true
+}

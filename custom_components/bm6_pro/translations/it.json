@@ -1,0 +1,85 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Aggiungi sensore BM6 Pro",
+        "description": "Configura un sensore batteria BM6 con concorrenza BLE adattiva, presenza in box, cattura avviamenti, storico offline e protezione solfatazione.",
+        "data": {
+          "mac": "Dispositivo BM6 (MAC Address)",
+          "name": "Nome Veicolo",
+          "battery_type": "Tipologia Batteria",
+          "soc_mode": "Calcolo Percentuale Carica (SoC)",
+          "custom_v_100": "Tensione 100% Personalizzata (V)",
+          "custom_v_0": "Tensione 0% Personalizzata (V)",
+          "scan_interval": "Intervallo polling in box (secondi)",
+          "away_timeout": "Timeout assenza per Fuori Box (secondi)",
+          "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
+          "offline_mode": "Comportamento quando Fuori Box",
+          "history_sync": "Scarica storico offline al rientro"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Questo sensore BM6 è già configurato."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opzioni BM6 Pro",
+        "data": {
+          "battery_type": "Tipologia Batteria",
+          "soc_mode": "Calcolo Percentuale Carica (SoC)",
+          "custom_v_100": "Tensione 100% Personalizzata (V)",
+          "custom_v_0": "Tensione 0% Personalizzata (V)",
+          "scan_interval": "Intervallo polling in box (secondi)",
+          "away_timeout": "Timeout assenza per Fuori Box (secondi)",
+          "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
+          "offline_mode": "Comportamento quando Fuori Box",
+          "history_sync": "Scarica storico offline al rientro"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "in_box": {
+        "name": "In Box"
+      },
+      "sulfation_risk": {
+        "name": "Pericolo Solfatazione"
+      }
+    },
+    "sensor": {
+      "voltage": {
+        "name": "Tensione"
+      },
+      "voltage_25c": {
+        "name": "Tensione Compensata 25°C"
+      },
+      "soc": {
+        "name": "Carica"
+      },
+      "temperature": {
+        "name": "Temperatura"
+      },
+      "state": {
+        "name": "Stato",
+        "state": {
+          "charging": "In Carica",
+          "resting": "Riposo",
+          "discharging": "In Scarica",
+          "low": "Bassa",
+          "away": "Fuori Box",
+          "unknown": "Sconosciuto"
+        }
+      },
+      "cranking_voltage": {
+        "name": "Tensione Avviamento"
+      },
+      "rssi": {
+        "name": "Segnale BLE (RSSI)"
+      }
+    }
+  }
+}
