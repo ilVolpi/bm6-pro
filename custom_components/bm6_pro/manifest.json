@@ -7,9 +7,8 @@
     }
   ],
   "categories": [
-    "sensor",
-    "energy",
-    "car"
+    "vehicles_transport",
+    "energy.meters_monitoring"
   ],
   "codeowners": [
     "@ilVolpi"
