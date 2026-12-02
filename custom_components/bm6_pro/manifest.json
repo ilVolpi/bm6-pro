@@ -6,6 +6,11 @@
       "local_name": "BM6*"
     }
   ],
+  "categories": [
+    "sensor",
+    "energy",
+    "car"
+  ],
   "codeowners": [
     "@ilVolpi"
   ],
