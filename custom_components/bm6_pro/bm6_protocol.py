@@ -41,6 +41,7 @@ class CrankingData:
     samples: list[float] = field(default_factory=list)
     timestamp: datetime | None = None
     header_p3: int = 0
+    status_code: int = 0
 
 
 @dataclass
@@ -86,6 +87,12 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
     start_marker = hex_stream.find("fffffe")
     end_marker = hex_stream.find("fffefe", start_marker + 6 if start_marker != -1 else 0)
     if start_marker == -1 or end_marker == -1:
+        _LOGGER.debug(
+            "Cranking parse failed (start=%d, end=%d), raw=%s",
+            start_marker,
+            end_marker,
+            hex_stream[:120],
+        )
         return None
 
     header_hex = hex_stream[:start_marker]
@@ -107,6 +114,7 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
     ]
 
     if not samples:
+        _LOGGER.debug("Cranking parse failed: 0 samples, header=%s", header_hex)
         return None
 
     raw_min_v = min(samples)
@@ -114,12 +122,25 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
     curve_duration_s = round(len(samples) * 0.01, 2)
     status_str = "low" if status_code == 0x02 else "normal"
 
+    _LOGGER.debug(
+        "Cranking parsed: header=%s status_code=0x%02x (%s) header_v=%.2fV raw_min=%.2fV dur=%dms p3=0x%04x samples=%d",
+        header_hex,
+        status_code,
+        status_str,
+        header_v,
+        raw_min_v,
+        duration_ms,
+        p3,
+        len(samples),
+    )
+
     return CrankingData(
         cranking_voltage=cranking_v,
         raw_min_voltage=raw_min_v,
         cranking_duration_ms=duration_ms,
         curve_duration_s=curve_duration_s,
         status=status_str,
+        status_code=status_code,
         sample_count=len(samples),
         samples=samples,
         header_p3=p3,
@@ -193,18 +214,21 @@ async def async_poll_bm6(
     live_event = asyncio.Event()
 
     device_flag = 0x01
+    info_hex = ""
     history_hex_parts: list[str] = []
     collecting_history = False
     crank_hex_parts: list[str] = []
     collecting_crank = False
+    crank_empty = False
     live_packet: bytes | None = None
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
-        nonlocal device_flag, collecting_history, collecting_crank, live_packet
+        nonlocal device_flag, info_hex, collecting_history, collecting_crank, crank_empty, live_packet
         plain = _decrypt_blocks(data)
         hex_str = plain.hex()
 
         if hex_str.startswith("d15501"):
+            info_hex = hex_str
             if len(plain) >= 7:
                 device_flag = plain[6]
             info_event.set()
@@ -220,6 +244,7 @@ async def async_poll_bm6(
                 collecting_history = False
                 history_event.set()
         elif hex_str.startswith("d15503ff"):
+            crank_empty = True
             crank_event.set()
         elif hex_str.startswith("d15503"):
             collecting_crank = True
@@ -237,6 +262,8 @@ async def async_poll_bm6(
         elif hex_str.startswith("d15507") and len(plain) >= 9:
             live_packet = plain
             live_event.set()
+        elif hex_str.startswith("d155"):
+            _LOGGER.debug("[%s] Unhandled BM6 frame: %s", ble_device.address, hex_str)
 
     async def _send(client: BleakClientWithServiceCache, cmd: bytes) -> None:
         await client.write_gatt_char(UUID_CHAR_WRITE, _encrypt_block(cmd), response=False)
@@ -255,6 +282,12 @@ async def async_poll_bm6(
         # 1. Info & buffer flags
         await _send(client, CMD_INFO)
         await asyncio.wait_for(info_event.wait(), timeout=2.5)
+        _LOGGER.debug(
+            "[%s] d15501 raw=%s device_flag=0x%02x",
+            ble_device.address,
+            info_hex,
+            device_flag,
+        )
 
         # 2. Ping
         await _send(client, CMD_PING)
@@ -281,21 +314,35 @@ async def async_poll_bm6(
                     )
             except TimeoutError:
                 collecting_history = False
-                _LOGGER.debug("Timeout reading flash history from %s", ble_device.address)
+                _LOGGER.debug("[%s] Timeout reading flash history", ble_device.address)
 
-        # 5. Cranking waveform when available (device_flag == 0x02) or forced
+        # 5. Cranking waveform when forced or device_flag == 0x02
         cranking_data: CrankingData | None = None
         if fetch_cranking or device_flag == 0x02:
+            _LOGGER.debug(
+                "[%s] Requesting d15503 (fetch_cranking=%s, device_flag=0x%02x)",
+                ble_device.address,
+                fetch_cranking,
+                device_flag,
+            )
             await _send(client, CMD_CRANKING)
             try:
                 await asyncio.wait_for(crank_event.wait(), timeout=3.5)
-                if crank_hex_parts:
+                if crank_empty:
+                    _LOGGER.debug("[%s] d15503 reply: empty (d15503ff)", ble_device.address)
+                elif crank_hex_parts:
                     cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
                     if cranking_data is not None:
                         cranking_data.timestamp = crank_ts_from_history
             except TimeoutError:
                 collecting_crank = False
-                _LOGGER.debug("Timeout reading cranking curve from %s", ble_device.address)
+                _LOGGER.debug("[%s] Timeout reading cranking curve", ble_device.address)
+        else:
+            _LOGGER.debug(
+                "[%s] Skipping d15503 (fetch_cranking=False, device_flag=0x%02x)",
+                ble_device.address,
+                device_flag,
+            )
 
         # 6. Live telemetry
         await _send(client, CMD_LIVE)
@@ -309,6 +356,17 @@ async def async_poll_bm6(
         charging_flag = int(live_packet[5])
         soc = int(live_packet[6])
         voltage = round(int.from_bytes(live_packet[7:9], "big") / 100.0, 2)
+
+        _LOGGER.debug(
+            "[%s] d15507 raw=%s V=%.2f SoC=%d%% T=%dC chg_flag=0x%02x dev_flag=0x%02x",
+            ble_device.address,
+            live_packet.hex(),
+            voltage,
+            soc,
+            temperature,
+            charging_flag,
+            device_flag,
+        )
 
         return BM6Telemetry(
             voltage=voltage,

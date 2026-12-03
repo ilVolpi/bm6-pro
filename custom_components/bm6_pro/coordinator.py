@@ -110,6 +110,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.consecutive_errors: int = 0
         self._first_poll_done: bool = False
         self._pending_history_records: int = 0
+        self._pending_cranking_check: bool = True
+        self._last_battery_state: str | None = None
         self._unsub_initial_bg: Any = None
 
         super().__init__(
@@ -151,6 +153,30 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         stagger = 1.5 + (int(self.mac.replace(":", ""), 16) % 5) * 0.8
         self._unsub_initial_bg = async_call_later(self.hass, stagger, _kickoff)
 
+    def _mark_returned(self, now: datetime, trigger_refresh: bool = True) -> None:
+        """Centralize Away -> Home transition so history and cranking are always scheduled."""
+        self.is_in_box = True
+        self.last_returned = now
+        self._pending_cranking_check = True
+
+        if self.history_sync_enabled:
+            if self.last_departed is not None:
+                away_seconds = (now - self.last_departed).total_seconds()
+                needed = math.ceil(away_seconds / HISTORY_STEP_SECONDS) + 5
+                self._pending_history_records = max(10, min(HISTORY_MAX_RECORDS, needed))
+            else:
+                self._pending_history_records = HISTORY_MAX_RECORDS
+
+        _LOGGER.info(
+            "%s (%s) returned in range: scheduling refresh (history=%d, cranking_check=True)",
+            self.vehicle_name,
+            self.mac,
+            self._pending_history_records,
+        )
+        if trigger_refresh:
+            self.async_set_updated_data(self.last_valid_telemetry)
+            self.hass.async_create_task(self.async_request_refresh())
+
     @callback
     def _on_ble_advertisement(
         self,
@@ -164,23 +190,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.rssi = service_info.rssi
 
         if not self.is_in_box:
-            self.is_in_box = True
-            self.last_returned = now
-            if self.history_sync_enabled and self.last_departed is not None:
-                away_seconds = (now - self.last_departed).total_seconds()
-                needed = math.ceil(away_seconds / HISTORY_STEP_SECONDS) + 5
-                self._pending_history_records = max(10, min(HISTORY_MAX_RECORDS, needed))
-            elif self.history_sync_enabled:
-                self._pending_history_records = HISTORY_MAX_RECORDS
-
-            _LOGGER.info(
-                "%s (%s) returned in range: triggering immediate refresh (history: %d samples)",
-                self.vehicle_name,
-                self.mac,
-                self._pending_history_records,
-            )
-            self.async_set_updated_data(self.last_valid_telemetry)
-            self.hass.async_create_task(self.async_request_refresh())
+            self._mark_returned(now, trigger_refresh=True)
 
     @callback
     def _check_presence_timeout(self, now: datetime) -> None:
@@ -193,10 +203,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self._last_seen_monotonic = info.time
                 self.last_seen = now - timedelta(seconds=delta_mono)
                 if not self.is_in_box and delta_mono < self.away_timeout:
-                    self.is_in_box = True
-                    self.last_returned = now
-                    self.async_set_updated_data(self.last_valid_telemetry)
-                    self.hass.async_create_task(self.async_request_refresh())
+                    self._mark_returned(now, trigger_refresh=True)
                     return
 
         if self._last_seen_monotonic is not None:
@@ -235,9 +242,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self.hass, self.mac, connectable=True
         )
         if ble_device is not None and not self.is_in_box:
-            self.is_in_box = True
-            self.last_seen = dt_util.utcnow()
+            now = dt_util.utcnow()
+            self.last_seen = now
             self._last_seen_monotonic = time.monotonic()
+            self._mark_returned(now, trigger_refresh=False)
 
         if not self.is_in_box and self._first_poll_done:
             _LOGGER.debug("%s is away: skipping GATT poll", self.vehicle_name)
@@ -250,7 +258,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             raise UpdateFailed(f"BLE device {self.mac} not reachable")
 
         records_to_fetch = self._pending_history_records if self.history_sync_enabled else 0
-        force_crank = (not self._first_poll_done) or (records_to_fetch > 0)
+        force_crank = (
+            (not self._first_poll_done)
+            or self._pending_cranking_check
+            or (records_to_fetch > 0)
+        )
 
         async with self.get_ble_semaphore():
             try:
@@ -278,12 +290,26 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
         self._first_poll_done = True
         self._pending_history_records = 0
+        self._pending_cranking_check = False
         self.consecutive_errors = 0
         self.last_poll_success = dt_util.utcnow()
         self.last_seen = self.last_poll_success
         self._last_seen_monotonic = time.monotonic()
         self.is_in_box = True
         self.last_valid_telemetry = telemetry
+
+        prev_state = self._last_battery_state
+        new_state = self.compute_battery_state()
+        self._last_battery_state = new_state
+        if prev_state == "charging" and new_state != "charging" and not force_crank:
+            _LOGGER.debug(
+                "%s (%s): state %s -> %s, scheduling cranking check on next poll",
+                self.vehicle_name,
+                self.mac,
+                prev_state,
+                new_state,
+            )
+            self._pending_cranking_check = True
 
         if telemetry.cranking is not None:
             self.last_cranking = telemetry.cranking
