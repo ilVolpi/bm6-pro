@@ -6,10 +6,6 @@
       "local_name": "BM6*"
     }
   ],
-  "categories": [
-    "vehicles_transport",
-    "energy.meters_monitoring"
-  ],
   "codeowners": [
     "@ilVolpi"
   ],
@@ -24,5 +20,5 @@
   "requirements": [
     "bleak-retry-connector>=3.4.0"
   ],
-  "version": "0.4.1"
+  "version": "0.4.2"
 }

@@ -107,7 +107,7 @@ class BM6VoltageSensor(BM6BaseSensor):
 
 
 class BM6CompensatedVoltageSensor(BM6BaseSensor):
-    """Temperature-normalized battery voltage at 25 °C."""
+    """Temperature-normalized resting battery voltage at 25 °C."""
 
     _attr_device_class = SensorDeviceClass.VOLTAGE
     _attr_state_class = SensorStateClass.MEASUREMENT
@@ -230,6 +230,20 @@ class BM6CrankingSensor(BM6BaseSensor):
     _attr_suggested_display_precision = 2
     _attr_icon = "mdi:engine-outline"
 
+    _RESTORE_ATTR_KEYS = (
+        "cranking_timestamp",
+        "cranking_timestamp_source",
+        "cranking_duration_ms",
+        "cranking_status",
+        "cranking_status_code",
+        "cranking_age_raw",
+        "raw_min_voltage",
+        "curve_duration_s",
+        "sample_count",
+        "samples",
+        "archive_count",
+    )
+
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
         super().__init__(coordinator, "cranking_voltage", "cranking_voltage")
         self._restored_attrs: dict[str, Any] = {}
@@ -261,25 +275,21 @@ class BM6CrankingSensor(BM6BaseSensor):
         if c is not None:
             return {
                 "cranking_timestamp": c.timestamp.isoformat() if c.timestamp else None,
+                "cranking_timestamp_source": c.timestamp_source,
                 "cranking_duration_ms": c.cranking_duration_ms,
                 "cranking_status": c.status,
+                "cranking_status_code": c.status_code,
+                "cranking_age_raw": c.header_p3,
                 "raw_min_voltage": c.raw_min_voltage,
                 "curve_duration_s": c.curve_duration_s,
                 "sample_count": c.sample_count,
                 "samples": c.samples,
+                "archive_count": len(self.coordinator.cranking_archive),
             }
         return {
             k: v
             for k, v in self._restored_attrs.items()
-            if k in (
-                "cranking_timestamp",
-                "cranking_duration_ms",
-                "cranking_status",
-                "raw_min_voltage",
-                "curve_duration_s",
-                "sample_count",
-                "samples",
-            )
+            if k in self._RESTORE_ATTR_KEYS
         }
 
 

@@ -1,4 +1,4 @@
-"""Coordinator with adaptive BLE concurrency, fast non-blocking startup, presence & history."""
+"""Coordinator with shared BLE serialization, cold-start presence, persistent cranking & history."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from homeassistant.const import PERCENTAGE, UnitOfElectricPotential, UnitOfTempe
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -36,6 +37,7 @@ from .const import (
     CONF_OFFLINE_MODE,
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
+    CRANKING_ARCHIVE_MAX,
     DEFAULT_AWAY_TIMEOUT,
     DEFAULT_BATTERY_TYPE,
     DEFAULT_CUSTOM_V_0,
@@ -48,14 +50,17 @@ from .const import (
     DOMAIN,
     HISTORY_MAX_RECORDS,
     HISTORY_STEP_SECONDS,
+    OCV_TEMP_COEFF_V_PER_C,
+    SHARED_BLE_SEMAPHORE_KEY,
     SOC_MODE_VOLTAGE,
+    STORAGE_VERSION,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
-    """Manages BLE presence, semaphore-controlled polling, history backfill and battery state."""
+    """Manages BLE presence, shared semaphore polling, history backfill and persistent cranking."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
@@ -89,20 +94,25 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC)
         )
         self.max_concurrent_ble: int = int(
-            opts.get(CONF_MAX_CONCURRENT_BLE, data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE))
+            opts.get(
+                CONF_MAX_CONCURRENT_BLE,
+                data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE),
+            )
         )
 
-        # Presence tracking using HA BLE scanner monotonic timestamps
-        self.is_in_box: bool = True
+        # Presence tracking using HA BLE scanner monotonic timestamps (cold-start safe)
+        self._started_monotonic: float = time.monotonic()
+        self.is_in_box: bool = False
         self.last_seen: datetime | None = None
         self._last_seen_monotonic: float | None = None
         self.last_departed: datetime | None = None
         self.last_returned: datetime | None = None
         self.rssi: int | None = None
 
-        # Anti-unavailable & historical cache
+        # Anti-unavailable, cranking archive & historical cache
         self.last_valid_telemetry: BM6Telemetry | None = None
         self.last_cranking: CrankingData | None = None
+        self.cranking_archive: list[dict[str, Any]] = []
         self.last_poll_success: datetime | None = None
         self.last_history_sync: datetime | None = None
         self.last_history_count: int = 0
@@ -111,8 +121,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._first_poll_done: bool = False
         self._pending_history_records: int = 0
         self._pending_cranking_check: bool = True
-        self._last_battery_state: str | None = None
         self._unsub_initial_bg: Any = None
+
+        mac_slug = self.mac.lower().replace(":", "_")
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}_{mac_slug}"
+        )
+        self._storage_loaded: bool = False
 
         super().__init__(
             hass,
@@ -121,12 +136,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             update_interval=timedelta(seconds=scan_interval),
         )
 
-        # Seed immediately from HA's BLE scanner cache
+        # Seed presence accurately from HA's BLE scanner cache
         initial_info = bluetooth.async_last_service_info(hass, self.mac, connectable=True)
         if initial_info is not None:
-            self.last_seen = dt_util.utcnow()
+            age = max(0.0, time.monotonic() - initial_info.time)
             self._last_seen_monotonic = initial_info.time
+            self.last_seen = dt_util.utcnow() - timedelta(seconds=age)
             self.rssi = initial_info.rssi
+            if age < self.away_timeout:
+                self.is_in_box = True
 
         self._unsub_adv = bluetooth.async_register_callback(
             hass,
@@ -140,6 +158,52 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             timedelta(seconds=20),
         )
 
+    async def _async_load_storage(self) -> None:
+        """Load persisted cranking event & rolling archive from .storage/."""
+        if self._storage_loaded:
+            return
+        self._storage_loaded = True
+        try:
+            stored = await self._store.async_load()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s: failed loading cranking store: %s", self.vehicle_name, err)
+            return
+        if not isinstance(stored, dict):
+            return
+        raw_archive = stored.get("cranking_archive")
+        if isinstance(raw_archive, list):
+            self.cranking_archive = [x for x in raw_archive if isinstance(x, dict)][
+                -CRANKING_ARCHIVE_MAX:
+            ]
+        raw_last = stored.get("last_cranking")
+        if isinstance(raw_last, dict) and self.last_cranking is None:
+            restored = CrankingData.from_storage_dict(raw_last)
+            if restored is not None:
+                self.last_cranking = restored
+
+    async def _async_save_cranking(self, cranking: CrankingData) -> None:
+        """Persist latest cranking event and deduplicated rolling archive."""
+        entry_dict = cranking.to_storage_dict()
+        sig = cranking.signature()
+        is_duplicate = False
+        if self.cranking_archive:
+            prev = CrankingData.from_storage_dict(self.cranking_archive[-1])
+            if prev is not None and prev.signature() == sig:
+                is_duplicate = True
+        if not is_duplicate:
+            self.cranking_archive.append(entry_dict)
+            if len(self.cranking_archive) > CRANKING_ARCHIVE_MAX:
+                self.cranking_archive = self.cranking_archive[-CRANKING_ARCHIVE_MAX:]
+        try:
+            await self._store.async_save(
+                {
+                    "last_cranking": entry_dict,
+                    "cranking_archive": self.cranking_archive,
+                }
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s: failed saving cranking store: %s", self.vehicle_name, err)
+
     def schedule_initial_background_sync(self) -> None:
         """Schedule non-blocking initial live + history sync right after startup."""
         if self.history_sync_enabled:
@@ -147,7 +211,14 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
         @callback
         def _kickoff(_now: datetime) -> None:
-            self.hass.async_create_task(self.async_request_refresh())
+            async def _init_and_refresh() -> None:
+                await self._async_load_storage()
+                if self.is_in_box:
+                    await self.async_request_refresh()
+                else:
+                    self.async_set_updated_data(self.last_valid_telemetry)
+
+            self.hass.async_create_task(_init_and_refresh())
 
         # Stagger slightly by MAC hash so multiple vehicles don't collide at t=0
         stagger = 1.5 + (int(self.mac.replace(":", ""), 16) % 5) * 0.8
@@ -204,14 +275,14 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self.last_seen = now - timedelta(seconds=delta_mono)
                 if not self.is_in_box and delta_mono < self.away_timeout:
                     self._mark_returned(now, trigger_refresh=True)
-                    return
+                return
 
         if self._last_seen_monotonic is not None:
             elapsed = time.monotonic() - self._last_seen_monotonic
         elif self.last_seen is not None:
             elapsed = (now - self.last_seen).total_seconds()
         else:
-            return
+            elapsed = time.monotonic() - self._started_monotonic
 
         if self.is_in_box and elapsed > self.away_timeout:
             self.is_in_box = False
@@ -225,19 +296,25 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self.async_set_updated_data(self.last_valid_telemetry)
 
     def get_ble_semaphore(self) -> asyncio.Semaphore:
-        """Return shared global BLE semaphore sized by configured proxy concurrency."""
-        domain_data: dict[str, Any] = self.hass.data.setdefault(DOMAIN, {})
+        """Return BLE semaphore (shared with zoe_obd when serialized at 1 slot).
+
+        Never recreates an active semaphore at runtime to avoid breaking mutual exclusion.
+        """
         desired = max(1, min(3, self.max_concurrent_ble))
-        if (
-            "ble_semaphore" not in domain_data
-            or domain_data.get("ble_semaphore_size") != desired
-        ):
+        if desired == 1:
+            if SHARED_BLE_SEMAPHORE_KEY not in self.hass.data:
+                self.hass.data[SHARED_BLE_SEMAPHORE_KEY] = asyncio.Semaphore(1)
+            return self.hass.data[SHARED_BLE_SEMAPHORE_KEY]
+
+        domain_data: dict[str, Any] = self.hass.data.setdefault(DOMAIN, {})
+        if "ble_semaphore" not in domain_data:
             domain_data["ble_semaphore"] = asyncio.Semaphore(desired)
-            domain_data["ble_semaphore_size"] = desired
         return domain_data["ble_semaphore"]
 
     async def _async_update_data(self) -> BM6Telemetry | None:
-        """Execute GATT polling controlled by the global BLE concurrency semaphore."""
+        """Execute GATT polling controlled by the shared BLE concurrency semaphore."""
+        await self._async_load_storage()
+
         ble_device = bluetooth.async_ble_device_from_address(
             self.hass, self.mac, connectable=True
         )
@@ -247,7 +324,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._last_seen_monotonic = time.monotonic()
             self._mark_returned(now, trigger_refresh=False)
 
-        if not self.is_in_box and self._first_poll_done:
+        if not self.is_in_box:
             _LOGGER.debug("%s is away: skipping GATT poll", self.vehicle_name)
             return self.last_valid_telemetry
 
@@ -286,7 +363,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     return self.last_valid_telemetry
                 raise UpdateFailed(f"Error reading {self.vehicle_name}: {err}") from err
             finally:
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.5)
 
         self._first_poll_done = True
         self._pending_history_records = 0
@@ -298,21 +375,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.is_in_box = True
         self.last_valid_telemetry = telemetry
 
-        prev_state = self._last_battery_state
-        new_state = self.compute_battery_state()
-        self._last_battery_state = new_state
-        if prev_state == "charging" and new_state != "charging" and not force_crank:
-            _LOGGER.debug(
-                "%s (%s): state %s -> %s, scheduling cranking check on next poll",
-                self.vehicle_name,
-                self.mac,
-                prev_state,
-                new_state,
-            )
-            self._pending_cranking_check = True
-
         if telemetry.cranking is not None:
             self.last_cranking = telemetry.cranking
+            await self._async_save_cranking(telemetry.cranking)
 
         if telemetry.history:
             self.last_history_sync = self.last_poll_success
@@ -323,6 +388,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     "v": s.voltage,
                     "soc": s.soc,
                     "temp": s.temperature,
+                    "flag": s.flag,
                 }
                 for s in telemetry.history
             ]
@@ -331,7 +397,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         return telemetry
 
     def _import_history_to_recorder(self, samples: list[HistorySample]) -> None:
-        """Import offline samples into Home Assistant Long-Term Statistics."""
+        """Import completed past hours of offline samples into HA Long-Term Statistics."""
         ent_reg = er.async_get(self.hass)
         voltage_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{self.mac}_voltage")
         soc_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{self.mac}_soc")
@@ -340,15 +406,16 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if not voltage_eid:
             return
 
+        current_hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         hourly: dict[datetime, list[HistorySample]] = defaultdict(list)
         for s in samples:
             hour_start = s.timestamp.replace(minute=0, second=0, microsecond=0)
-            hourly[hour_start].append(s)
+            if hour_start < current_hour_start:
+                hourly[hour_start].append(s)
 
-        sorted_hours = sorted(hourly.keys())
-        if len(sorted_hours) <= 1:
+        completed_hours = sorted(hourly.keys())
+        if not completed_hours:
             return
-        completed_hours = sorted_hours[:-1]
 
         v_stats: list[StatisticData] = []
         s_stats: list[StatisticData] = []
@@ -426,7 +493,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 t_stats,
             )
         _LOGGER.info(
-            "%s: imported %d hours of offline history into Recorder",
+            "%s: imported %d completed hours of offline history into Recorder",
             self.vehicle_name,
             len(completed_hours),
         )
@@ -462,24 +529,30 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         return t.soc
 
     def get_compensated_voltage(self) -> float | None:
-        """Compute temperature-normalized voltage at 25 °C."""
+        """Compute OCV temperature-normalized voltage at 25 °C.
+
+        Uses the physically accurate 6-cell lead-acid OCV coefficient (~+1.2 mV/°C),
+        avoiding the charging-voltage coefficient (-24 mV/°C) that caused false winter alerts.
+        """
         t = self.last_valid_telemetry
         if t is None:
             return None
         prof = self._get_profile()
         if not prof.get("temp_comp", True):
             return t.voltage
-        return round(t.voltage + 0.024 * (t.temperature - 25.0), 2)
+        return round(t.voltage - OCV_TEMP_COEFF_V_PER_C * (t.temperature - 25.0), 2)
 
     def get_sulfation_threshold(self) -> float:
         """Return sulfation/undervoltage threshold for selected battery chemistry."""
         return float(self._get_profile()["sulfation"])
 
     def is_sulfation_risk(self) -> bool:
-        """True if vehicle is in range, not charging, and normalized voltage is below threshold."""
+        """True if vehicle is in range, strictly resting (not charging), and OCV is below threshold."""
         if not self.is_in_box or self.last_valid_telemetry is None:
             return False
         if self.compute_battery_state() == "charging":
+            return False
+        if self.last_valid_telemetry.charging_flag != 0x00:
             return False
         v25 = self.get_compensated_voltage()
         if v25 is None:

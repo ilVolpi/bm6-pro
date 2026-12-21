@@ -2,6 +2,9 @@
 
 DOMAIN = "bm6_pro"
 
+# Shared BLE semaphore key (shared with zoe_obd when max_concurrent_ble == 1)
+SHARED_BLE_SEMAPHORE_KEY = "box_ble_shared_semaphore"
+
 # GATT Service & Characteristics
 UUID_SERVICE = "0000fff0-0000-1000-8000-00805f9b34fb"
 UUID_CHAR_WRITE = "0000fff3-0000-1000-8000-00805f9b34fb"
@@ -26,10 +29,10 @@ CONF_HISTORY_SYNC = "history_sync"
 CONF_MAX_CONCURRENT_BLE = "max_concurrent_ble"
 
 # Defaults
-DEFAULT_SCAN_INTERVAL = 60      # 60s quasi real-time polling
-DEFAULT_AWAY_TIMEOUT = 180      # 3 minutes without BLE presence -> away
+DEFAULT_SCAN_INTERVAL = 300  # 5 minutes default to avoid proxy contention
+DEFAULT_AWAY_TIMEOUT = 180  # 3 minutes without BLE presence -> away
 DEFAULT_HISTORY_SYNC = True
-DEFAULT_MAX_CONCURRENT_BLE = 2  # Safe default (works with single dongle & ESP32 proxies; up to 3)
+DEFAULT_MAX_CONCURRENT_BLE = 1  # Serialized BLE default (shared with zoe_obd on ESP32 proxy)
 DEFAULT_CUSTOM_V_100 = 12.89
 DEFAULT_CUSTOM_V_0 = 11.90
 
@@ -50,17 +53,25 @@ DEFAULT_SOC_MODE = SOC_MODE_DEVICE
 # Chemistry voltage tables (100% -> 0% resting voltage) & sulfation/undervoltage thresholds (@ 25 °C)
 BATTERY_PROFILES = {
     BATTERY_TYPE_LEAD_ACID: {"v100": 12.70, "v0": 11.80, "sulfation": 12.25, "charging": 13.20, "temp_comp": True},
-    BATTERY_TYPE_AGM:       {"v100": 12.85, "v0": 11.90, "sulfation": 12.40, "charging": 13.25, "temp_comp": True},
-    BATTERY_TYPE_EFB:       {"v100": 12.78, "v0": 11.85, "sulfation": 12.30, "charging": 13.22, "temp_comp": True},
-    BATTERY_TYPE_GEL:       {"v100": 12.85, "v0": 11.90, "sulfation": 12.40, "charging": 13.25, "temp_comp": True},
-    BATTERY_TYPE_LITHIUM:   {"v100": 13.40, "v0": 12.00, "sulfation": 12.80, "charging": 13.65, "temp_comp": False},
-    BATTERY_TYPE_CUSTOM:    {"v100": 12.89, "v0": 11.90, "sulfation": 12.35, "charging": 13.25, "temp_comp": True},
+    BATTERY_TYPE_AGM: {"v100": 12.85, "v0": 11.90, "sulfation": 12.40, "charging": 13.25, "temp_comp": True},
+    BATTERY_TYPE_EFB: {"v100": 12.78, "v0": 11.85, "sulfation": 12.30, "charging": 13.22, "temp_comp": True},
+    BATTERY_TYPE_GEL: {"v100": 12.85, "v0": 11.90, "sulfation": 12.40, "charging": 13.25, "temp_comp": True},
+    BATTERY_TYPE_LITHIUM: {"v100": 13.40, "v0": 12.00, "sulfation": 12.80, "charging": 13.65, "temp_comp": False},
+    BATTERY_TYPE_CUSTOM: {"v100": 12.89, "v0": 11.90, "sulfation": 12.35, "charging": 13.25, "temp_comp": True},
 }
+
+# Physically accurate 6-cell lead-acid OCV thermal coefficient (~+0.2 mV/°C/cell = +0.0012 V/°C)
+# Note: charging voltage compensation (-0.024 V/°C) does NOT apply to resting OCV.
+OCV_TEMP_COEFF_V_PER_C = 0.0012
 
 OFFLINE_MODE_HOLD = "hold_last"
 OFFLINE_MODE_UNAVAILABLE = "unavailable"
 DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
 
-# Flash history step (1 sample every 120 seconds)
+# Flash history step (verified: 1 sample every 120 seconds)
 HISTORY_STEP_SECONDS = 120
 HISTORY_MAX_RECORDS = 150
+
+# Persistent cranking archive (stored outside Recorder in .storage/)
+STORAGE_VERSION = 1
+CRANKING_ARCHIVE_MAX = 20

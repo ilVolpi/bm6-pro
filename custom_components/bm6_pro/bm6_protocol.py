@@ -21,16 +21,25 @@ CMD_PING = bytes.fromhex("d1550200000000000000000000000000")
 CMD_CRANKING = bytes.fromhex("d1550300000000000000000000000000")
 CMD_LIVE = bytes.fromhex("d1550700000000000000000000000000")
 
+# Verified history event separators (trip stop / event markers)
+HISTORY_MARKERS = ("00000001", "00010001")
+
 
 def _build_history_cmd(record_count: int) -> bytes:
-    """Build history dump request frame."""
+    """Build history dump request frame (count at bytes 7..8, big-endian).
+
+    Verified from HCI captures:
+      10 records -> d1550500000000000a00000000000000
+      24 records -> d1550500000000001800000000000000
+      89 records -> d1550500000000005900000000000000
+    """
     count = max(1, min(record_count, 500))
-    return b"\xd1\x55\x05\x00\x00\x00\x00\x00" + count.to_bytes(2, "big") + b"\x00" * 6
+    return b"\xd1\x55\x05\x00\x00\x00\x00" + count.to_bytes(2, "big") + b"\x00" * 7
 
 
 @dataclass
 class CrankingData:
-    """Parsed engine cranking event data."""
+    """Parsed engine cranking event data (d15503)."""
 
     cranking_voltage: float
     raw_min_voltage: float
@@ -42,11 +51,61 @@ class CrankingData:
     timestamp: datetime | None = None
     header_p3: int = 0
     status_code: int = 0
+    timestamp_source: str = "unknown"
+
+    def signature(self) -> tuple[float, float, int, int, int]:
+        """Return a deterministic signature for deduplicating identical cranking curves."""
+        return (
+            self.cranking_voltage,
+            self.raw_min_voltage,
+            self.cranking_duration_ms,
+            self.sample_count,
+            self.status_code,
+        )
+
+    def to_storage_dict(self) -> dict[str, Any]:
+        """Serialize to a JSON-safe dictionary for persistent storage."""
+        return {
+            "cranking_voltage": self.cranking_voltage,
+            "raw_min_voltage": self.raw_min_voltage,
+            "cranking_duration_ms": self.cranking_duration_ms,
+            "curve_duration_s": self.curve_duration_s,
+            "status": self.status,
+            "status_code": self.status_code,
+            "sample_count": self.sample_count,
+            "samples": self.samples,
+            "timestamp": self.timestamp.isoformat() if self.timestamp else None,
+            "header_p3": self.header_p3,
+            "timestamp_source": self.timestamp_source,
+        }
+
+    @classmethod
+    def from_storage_dict(cls, data: dict[str, Any]) -> CrankingData | None:
+        """Restore CrankingData from persistent storage."""
+        try:
+            ts_raw = data.get("timestamp")
+            ts = datetime.fromisoformat(ts_raw) if isinstance(ts_raw, str) else None
+            samples = [float(x) for x in data.get("samples", [])]
+            return cls(
+                cranking_voltage=float(data["cranking_voltage"]),
+                raw_min_voltage=float(data.get("raw_min_voltage", data["cranking_voltage"])),
+                cranking_duration_ms=int(data.get("cranking_duration_ms", 0)),
+                curve_duration_s=float(data.get("curve_duration_s", round(len(samples) * 0.01, 2))),
+                status=str(data.get("status", "normal")),
+                status_code=int(data.get("status_code", 0)),
+                sample_count=int(data.get("sample_count", len(samples))),
+                samples=samples,
+                timestamp=ts,
+                header_p3=int(data.get("header_p3", 0)),
+                timestamp_source=str(data.get("timestamp_source", "restored")),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
 
 
 @dataclass
 class HistorySample:
-    """Single historical flash record."""
+    """Single historical flash record (d15505)."""
 
     timestamp: datetime
     voltage: float
@@ -83,7 +142,20 @@ def _decrypt_blocks(raw: bytearray | bytes) -> bytes:
 
 
 def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
-    """Parse header and 12-bit 100 Hz cranking voltage waveform."""
+    """Parse header and 12-bit 100 Hz cranking voltage waveform.
+
+    Verified frame format:
+      d15503 SS VVVV DDDD PPPP fffffe <12-bit samples (10 mV LSB)> fffefe
+    where:
+      SS   = status_code (0x01 = normal, 0x02 = low)
+      VVVV = header cranking voltage * 100 (matches official BM6 app 1:1)
+      DDDD = cranking duration in ms (matches official BM6 app 1:1)
+      PPPP = raw age/offset counter (0x0000 for live start; >0 for offline start)
+    """
+    header_start = hex_stream.find("d15503")
+    if header_start > 0:
+        hex_stream = hex_stream[header_start:]
+
     start_marker = hex_stream.find("fffffe")
     end_marker = hex_stream.find("fffefe", start_marker + 6 if start_marker != -1 else 0)
     if start_marker == -1 or end_marker == -1:
@@ -120,7 +192,12 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
     raw_min_v = min(samples)
     cranking_v = header_v if header_v > 0 else raw_min_v
     curve_duration_s = round(len(samples) * 0.01, 2)
-    status_str = "low" if status_code == 0x02 else "normal"
+    if status_code == 0x02:
+        status_str = "low"
+    elif status_code == 0x01:
+        status_str = "normal"
+    else:
+        status_str = "low" if cranking_v < 9.6 else "normal"
 
     _LOGGER.debug(
         "Cranking parsed: header=%s status_code=0x%02x (%s) header_v=%.2fV raw_min=%.2fV dur=%dms p3=0x%04x samples=%d",
@@ -150,22 +227,30 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
 def _parse_history_hex(
     hex_stream: str, reference_time: datetime
 ) -> tuple[list[HistorySample], datetime | None]:
-    """Parse buffered offline history records (1 step = 120s backwards from reference_time)."""
+    """Parse buffered offline history records (1 step = 120s backwards from reference_time).
+
+    Verified flags & markers:
+      - 00000000: zero padding
+      - 00000001 / 00010001: trip/event separator marker
+      - flag == 2: engine start / charging onset
+      - flag == 4: engine stop / trip end
+    """
     end_marker = hex_stream.find("fffefe")
     payload = hex_stream[:end_marker] if end_marker != -1 else hex_stream
     usable_len = (len(payload) // 8) * 8
 
     samples: list[HistorySample] = []
     step_index = 0
-    last_crank_time: datetime | None = None
+    last_start_time: datetime | None = None
+    last_marker_time: datetime | None = None
 
     for i in range(0, usable_len, 8):
         word = payload[i : i + 8]
         if word == "00000000":
             continue
-        if word == "00010001":
-            if last_crank_time is None:
-                last_crank_time = reference_time - timedelta(
+        if word in HISTORY_MARKERS:
+            if last_marker_time is None:
+                last_marker_time = reference_time - timedelta(
                     seconds=step_index * HISTORY_STEP_SECONDS
                 )
             continue
@@ -183,6 +268,9 @@ def _parse_history_hex(
         temperature = -(temp_raw & 0x7F) if (temp_raw & 0x80) else temp_raw
         ts = reference_time - timedelta(seconds=step_index * HISTORY_STEP_SECONDS)
 
+        if flag == 2 and last_start_time is None:
+            last_start_time = ts
+
         samples.append(
             HistorySample(
                 timestamp=ts,
@@ -195,7 +283,25 @@ def _parse_history_hex(
         step_index += 1
 
     samples.reverse()
-    return samples, last_crank_time
+    return samples, (last_start_time or last_marker_time)
+
+
+def _assign_cranking_timestamp(
+    cranking: CrankingData,
+    reference_time: datetime,
+    crank_ts_from_history: datetime | None,
+) -> None:
+    """Resolve best-effort timestamp for a cranking event with explicit provenance."""
+    if cranking.header_p3 == 0:
+        cranking.timestamp = reference_time
+        cranking.timestamp_source = "live"
+    elif crank_ts_from_history is not None:
+        cranking.timestamp = crank_ts_from_history
+        cranking.timestamp_source = "history"
+    else:
+        # Tentative offset until exact unit of header_p3 (1 min vs 2 min) is calibrated
+        cranking.timestamp = reference_time - timedelta(minutes=cranking.header_p3)
+        cranking.timestamp_source = "estimated_p3_min"
 
 
 async def async_poll_bm6(
@@ -210,7 +316,9 @@ async def async_poll_bm6(
     ping_event = asyncio.Event()
     mode_event = asyncio.Event()
     history_event = asyncio.Event()
-    crank_event = asyncio.Event()
+    crank_ack_event = asyncio.Event()
+    crank_started_event = asyncio.Event()
+    crank_done_event = asyncio.Event()
     live_event = asyncio.Event()
 
     device_flag = 0x01
@@ -219,11 +327,10 @@ async def async_poll_bm6(
     collecting_history = False
     crank_hex_parts: list[str] = []
     collecting_crank = False
-    crank_empty = False
     live_packet: bytes | None = None
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
-        nonlocal device_flag, info_hex, collecting_history, collecting_crank, crank_empty, live_packet
+        nonlocal device_flag, info_hex, collecting_history, collecting_crank, live_packet
         plain = _decrypt_blocks(data)
         hex_str = plain.hex()
 
@@ -240,23 +347,28 @@ async def async_poll_bm6(
             collecting_history = True
         elif collecting_history:
             history_hex_parts.append(hex_str)
-            if "fffefe" in hex_str:
+            if "fffefe" in "".join(history_hex_parts[-2:]):
                 collecting_history = False
                 history_event.set()
         elif hex_str.startswith("d15503ff"):
-            crank_empty = True
-            crank_event.set()
+            # Verified: d15503ff is strictly a command ACK, NOT an empty-buffer signal.
+            # When cranking data is stored, d1550301/02 follows ~25-100 ms later.
+            crank_ack_event.set()
         elif hex_str.startswith("d15503"):
             collecting_crank = True
+            crank_hex_parts.clear()
             crank_hex_parts.append(hex_str)
+            crank_started_event.set()
             if "fffefe" in hex_str:
                 collecting_crank = False
-                crank_event.set()
+                crank_done_event.set()
         elif collecting_crank:
             crank_hex_parts.append(hex_str)
-            if "fffefe" in hex_str:
+            # Check across the last two chunks: fffefe can span a 16-byte AES block boundary
+            # (verified in real capture: ...fff at end of block N, efe... at start of block N+1)
+            if "fffefe" in "".join(crank_hex_parts[-2:]):
                 collecting_crank = False
-                crank_event.set()
+                crank_done_event.set()
         elif hex_str.startswith("d15507ff"):
             pass
         elif hex_str.startswith("d15507") and len(plain) >= 9:
@@ -272,14 +384,14 @@ async def async_poll_bm6(
         BleakClientWithServiceCache,
         ble_device,
         ble_device.address,
-        max_attempts=2,
+        max_attempts=3,
     )
 
     try:
         await client.start_notify(UUID_CHAR_NOTIFY, _on_notify)
         await asyncio.sleep(0.08)
 
-        # 1. Info & buffer flags
+        # 1. Info
         await _send(client, CMD_INFO)
         await asyncio.wait_for(info_event.wait(), timeout=2.5)
         _LOGGER.debug(
@@ -293,60 +405,93 @@ async def async_poll_bm6(
         await _send(client, CMD_PING)
         await asyncio.wait_for(ping_event.wait(), timeout=2.5)
 
-        # 3. Mode ack
+        # 3. Mode ack (verified same sequence as official app: d15508 before d15505/d15503)
         cmd_mode = bytes([0xD1, 0x55, 0x08, device_flag]) + b"\x00" * 12
         await _send(client, cmd_mode)
         try:
             await asyncio.wait_for(mode_event.wait(), timeout=1.5)
-        except TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             pass
 
-        # 4. Offline flash history (only when requested, e.g. on return or background startup)
+        # 4. Offline flash history (only when requested, e.g. on return or startup sync)
         history_samples: list[HistorySample] = []
         crank_ts_from_history: datetime | None = None
         if history_records > 0:
             await _send(client, _build_history_cmd(history_records))
             try:
-                await asyncio.wait_for(history_event.wait(), timeout=5.0)
+                await asyncio.wait_for(history_event.wait(), timeout=6.0)
                 if history_hex_parts:
                     history_samples, crank_ts_from_history = _parse_history_hex(
                         "".join(history_hex_parts), reference_time
                     )
-            except TimeoutError:
+                    _LOGGER.debug(
+                        "[%s] d15505 requested=%d parsed=%d crank_ts=%s",
+                        ble_device.address,
+                        history_records,
+                        len(history_samples),
+                        crank_ts_from_history.isoformat() if crank_ts_from_history else None,
+                    )
+            except (asyncio.TimeoutError, TimeoutError):
                 collecting_history = False
                 _LOGGER.debug("[%s] Timeout reading flash history", ble_device.address)
 
-        # 5. Cranking waveform when forced or device_flag == 0x02
+        # 5. Cranking waveform (controlled explicitly by fetch_cranking; device_flag is static)
         cranking_data: CrankingData | None = None
-        if fetch_cranking or device_flag == 0x02:
+        if fetch_cranking:
             _LOGGER.debug(
-                "[%s] Requesting d15503 (fetch_cranking=%s, device_flag=0x%02x)",
+                "[%s] Requesting d15503 (device_flag=0x%02x)",
                 ble_device.address,
-                fetch_cranking,
                 device_flag,
             )
             await _send(client, CMD_CRANKING)
-            try:
-                await asyncio.wait_for(crank_event.wait(), timeout=3.5)
-                if crank_empty:
-                    _LOGGER.debug("[%s] d15503 reply: empty (d15503ff)", ble_device.address)
-                elif crank_hex_parts:
-                    cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
-                    if cranking_data is not None:
-                        cranking_data.timestamp = crank_ts_from_history
-            except TimeoutError:
-                collecting_crank = False
-                _LOGGER.debug("[%s] Timeout reading cranking curve", ble_device.address)
-        else:
-            _LOGGER.debug(
-                "[%s] Skipping d15503 (fetch_cranking=False, device_flag=0x%02x)",
-                ble_device.address,
-                device_flag,
-            )
 
-        # 6. Live telemetry
+            # Wait briefly for command ACK (d15503ff) or immediate curve start
+            try:
+                await asyncio.wait_for(crank_ack_event.wait(), timeout=1.5)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+            # After ACK, give the BM6 up to 1.2s to start streaming d1550301/02
+            if not crank_started_event.is_set():
+                try:
+                    await asyncio.wait_for(crank_started_event.wait(), timeout=1.2)
+                except (asyncio.TimeoutError, TimeoutError):
+                    _LOGGER.debug(
+                        "[%s] d15503: no stored cranking curve after ACK (ack=%s)",
+                        ble_device.address,
+                        crank_ack_event.is_set(),
+                    )
+
+            # Once waveform transmission has started, wait for terminator fffefe
+            if crank_started_event.is_set():
+                try:
+                    await asyncio.wait_for(crank_done_event.wait(), timeout=4.5)
+                    if crank_hex_parts:
+                        cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
+                        if cranking_data is not None:
+                            _assign_cranking_timestamp(
+                                cranking_data, reference_time, crank_ts_from_history
+                            )
+                except (asyncio.TimeoutError, TimeoutError):
+                    collecting_crank = False
+                    _LOGGER.debug("[%s] Timeout waiting for cranking fffefe", ble_device.address)
+
+        # 6. Live telemetry (also handle a spontaneous live cranking push if engine starts mid-poll)
         await _send(client, CMD_LIVE)
-        await asyncio.wait_for(live_event.wait(), timeout=timeout)
+        try:
+            await asyncio.wait_for(live_event.wait(), timeout=timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            if crank_started_event.is_set() and not crank_done_event.is_set():
+                await asyncio.wait_for(crank_done_event.wait(), timeout=4.5)
+            if cranking_data is None and crank_done_event.is_set() and crank_hex_parts:
+                cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
+                if cranking_data is not None:
+                    _assign_cranking_timestamp(cranking_data, reference_time, None)
+                # Official app re-sends CMD_LIVE after a spontaneous cranking burst
+                await _send(client, CMD_LIVE)
+                await asyncio.wait_for(live_event.wait(), timeout=timeout)
+            else:
+                raise
 
         if live_packet is None:
             raise TimeoutError("Live telemetry packet not received")
@@ -382,4 +527,7 @@ async def async_poll_bm6(
             await client.stop_notify(UUID_CHAR_NOTIFY)
         except Exception:  # noqa: BLE001
             pass
-        await client.disconnect()
+        try:
+            await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
