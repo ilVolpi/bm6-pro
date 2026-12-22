@@ -275,7 +275,6 @@ def _parse_history_hex(
 
     samples: list[HistorySample] = []
     step_index = 0
-    last_start_time: datetime | None = None
     last_marker_time: datetime | None = None
 
     for i in range(0, usable_len, 8):
@@ -283,7 +282,8 @@ def _parse_history_hex(
         if word == "00000000":
             continue
         if word in HISTORY_MARKERS:
-            if last_marker_time is None:
+            # Only explicit 00010001 marks a cranking event; flag==2 also triggers on smart charger pulses
+            if word == "00010001" and last_marker_time is None:
                 last_marker_time = reference_time - timedelta(
                     seconds=step_index * HISTORY_STEP_SECONDS
                 )
@@ -302,9 +302,6 @@ def _parse_history_hex(
         temperature = -(temp_raw & 0x7F) if (temp_raw & 0x80) else temp_raw
         ts = reference_time - timedelta(seconds=step_index * HISTORY_STEP_SECONDS)
 
-        if flag == 2 and last_start_time is None:
-            last_start_time = ts
-
         samples.append(
             HistorySample(
                 timestamp=ts,
@@ -317,7 +314,7 @@ def _parse_history_hex(
         step_index += 1
 
     samples.reverse()
-    return samples, (last_start_time or last_marker_time)
+    return samples, last_marker_time
 
 
 def _assign_cranking_timestamp(
@@ -333,14 +330,17 @@ def _assign_cranking_timestamp(
     if cranking.header_p3 == 0:
         cranking.timestamp = reference_time
         cranking.timestamp_source = "live"
-    elif crank_ts_from_history is not None:
-        cranking.timestamp = crank_ts_from_history
-        cranking.timestamp_source = "history"
-    else:
+    elif cranking.header_p3 > 0:
         cranking.timestamp = reference_time - timedelta(
             seconds=cranking.header_p3 * CRANKING_P3_STEP_SECONDS
         )
         cranking.timestamp_source = "p3_2min"
+    elif crank_ts_from_history is not None:
+        cranking.timestamp = crank_ts_from_history
+        cranking.timestamp_source = "history"
+    else:
+        cranking.timestamp = reference_time
+        cranking.timestamp_source = "download_time"
 
 
 async def async_poll_bm6(

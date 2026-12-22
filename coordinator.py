@@ -13,7 +13,11 @@ import time
 from typing import Any
 
 from homeassistant.components import bluetooth
-from homeassistant.components.recorder.models import StatisticData, StatisticMetaData
+from homeassistant.components.recorder.models import (
+    StatisticData,
+    StatisticMeanType,
+    StatisticMetaData,
+)
 from homeassistant.components.recorder.statistics import async_import_statistics
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfElectricPotential, UnitOfTemperature
@@ -23,6 +27,10 @@ from homeassistant.helpers.event import async_call_later, async_track_time_inter
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import (
+    ElectricPotentialConverter,
+    TemperatureConverter,
+)
 
 from .bm6_protocol import BM6Telemetry, CrankingData, HistorySample, async_poll_bm6
 from .const import (
@@ -587,7 +595,14 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 }
                 for s in telemetry.history
             ]
-            self._import_history_to_recorder(telemetry.history)
+            try:
+                self._import_history_to_recorder(telemetry.history)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning(
+                    "%s: failed importing offline history into Recorder: %s",
+                    self.vehicle_name,
+                    err,
+                )
 
         return telemetry
 
@@ -652,11 +667,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             async_import_statistics(
                 self.hass,
                 StatisticMetaData(
-                    has_mean=True,
+                    mean_type=StatisticMeanType.ARITHMETIC,
                     has_sum=False,
                     name=f"{self.vehicle_name} Voltage",
                     source="recorder",
                     statistic_id=voltage_eid,
+                    unit_class=ElectricPotentialConverter.UNIT_CLASS,
                     unit_of_measurement=UnitOfElectricPotential.VOLT,
                 ),
                 v_stats,
@@ -665,11 +681,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             async_import_statistics(
                 self.hass,
                 StatisticMetaData(
-                    has_mean=True,
+                    mean_type=StatisticMeanType.ARITHMETIC,
                     has_sum=False,
                     name=f"{self.vehicle_name} State of Charge",
                     source="recorder",
                     statistic_id=soc_eid,
+                    unit_class=None,
                     unit_of_measurement=PERCENTAGE,
                 ),
                 s_stats,
@@ -678,11 +695,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             async_import_statistics(
                 self.hass,
                 StatisticMetaData(
-                    has_mean=True,
+                    mean_type=StatisticMeanType.ARITHMETIC,
                     has_sum=False,
                     name=f"{self.vehicle_name} Temperature",
                     source="recorder",
                     statistic_id=temp_eid,
+                    unit_class=TemperatureConverter.UNIT_CLASS,
                     unit_of_measurement=UnitOfTemperature.CELSIUS,
                 ),
                 t_stats,
