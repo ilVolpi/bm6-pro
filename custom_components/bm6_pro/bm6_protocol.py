@@ -324,15 +324,28 @@ async def async_poll_bm6(
     device_flag = 0x01
     info_hex = ""
     history_hex_parts: list[str] = []
+    waiting_history = False
+    history_ack_seen = False
     collecting_history = False
     crank_hex_parts: list[str] = []
     collecting_crank = False
     live_packet: bytes | None = None
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
-        nonlocal device_flag, info_hex, collecting_history, collecting_crank, live_packet
+        nonlocal device_flag, info_hex, history_ack_seen, collecting_history, collecting_crank, live_packet
         plain = _decrypt_blocks(data)
         hex_str = plain.hex()
+
+        if waiting_history:
+            _LOGGER.debug(
+                "[%s] d15505-rx raw_len=%d mod16=%d collecting=%s head=%s tail=%s",
+                ble_device.address,
+                len(data),
+                len(data) % 16,
+                collecting_history,
+                hex_str[:32],
+                hex_str[-16:] if len(hex_str) > 32 else "",
+            )
 
         if hex_str.startswith("d15501"):
             info_hex = hex_str
@@ -343,9 +356,10 @@ async def async_poll_bm6(
             ping_event.set()
         elif hex_str.startswith("d15508"):
             mode_event.set()
-        elif hex_str.startswith("d15505"):
+        elif waiting_history and hex_str.startswith("d15505"):
+            history_ack_seen = True
             collecting_history = True
-        elif collecting_history:
+        elif waiting_history and collecting_history:
             history_hex_parts.append(hex_str)
             if "fffefe" in "".join(history_hex_parts[-2:]):
                 collecting_history = False
@@ -389,6 +403,11 @@ async def async_poll_bm6(
 
     try:
         await client.start_notify(UUID_CHAR_NOTIFY, _on_notify)
+        _LOGGER.debug(
+            "[%s] Connected mtu_size=%s",
+            ble_device.address,
+            getattr(client, "mtu_size", "n/a"),
+        )
         await asyncio.sleep(0.08)
 
         # 1. Info
@@ -417,7 +436,15 @@ async def async_poll_bm6(
         history_samples: list[HistorySample] = []
         crank_ts_from_history: datetime | None = None
         if history_records > 0:
-            await _send(client, _build_history_cmd(history_records))
+            cmd_hist = _build_history_cmd(history_records)
+            waiting_history = True
+            _LOGGER.debug(
+                "[%s] d15505-tx count=%d hex=%s",
+                ble_device.address,
+                history_records,
+                cmd_hist.hex(),
+            )
+            await _send(client, cmd_hist)
             try:
                 await asyncio.wait_for(history_event.wait(), timeout=6.0)
                 if history_hex_parts:
@@ -432,8 +459,15 @@ async def async_poll_bm6(
                         crank_ts_from_history.isoformat() if crank_ts_from_history else None,
                     )
             except (asyncio.TimeoutError, TimeoutError):
+                _LOGGER.debug(
+                    "[%s] Timeout reading flash history (ack=%s, chunks=%d)",
+                    ble_device.address,
+                    history_ack_seen,
+                    len(history_hex_parts),
+                )
+            finally:
+                waiting_history = False
                 collecting_history = False
-                _LOGGER.debug("[%s] Timeout reading flash history", ble_device.address)
 
         # 5. Cranking waveform (controlled explicitly by fetch_cranking; device_flag is static)
         cranking_data: CrankingData | None = None
