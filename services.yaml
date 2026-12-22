@@ -1,0 +1,28 @@
+get_cranking_history:
+  name: Get Cranking History
+  description: Retrieve archived 100 Hz cranking curves stored outside the Home Assistant Recorder.
+  fields:
+    mac:
+      name: MAC Address
+      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:CB:04). If omitted, returns all configured vehicles.
+      required: false
+      example: "3C:AB:72:EA:CB:04"
+      selector:
+        text:
+    limit:
+      name: Limit
+      description: Maximum number of most recent cranking events to return per vehicle (1-365).
+      required: false
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 365
+          mode: box
+    include_samples:
+      name: Include Waveform Samples
+      description: Include the full 100 Hz voltage sample arrays in the response.
+      required: false
+      default: true
+      selector:
+        boolean:

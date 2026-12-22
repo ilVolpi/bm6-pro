@@ -1,0 +1,114 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add BM6 Pro Battery Monitor",
+        "description": "Configure a BM6 BLE battery sensor with serialized BLE concurrency, range presence, cranking capture, offline history backfill, and battery health advisory.",
+        "data": {
+          "mac": "BM6 Device (MAC Address)",
+          "name": "Vehicle Name",
+          "battery_type": "Battery Chemistry Profile",
+          "soc_mode": "State of Charge Calculation",
+          "custom_v_100": "Custom 100% Voltage (V)",
+          "custom_v_0": "Custom 0% Voltage (V)",
+          "scan_interval": "Polling Interval in Range (seconds)",
+          "away_timeout": "Absence Timeout for Away State (seconds)",
+          "max_concurrent_ble": "Max Concurrent BLE Connections (1-3)",
+          "offline_mode": "Behavior While Away",
+          "history_sync": "Sync Offline Flash History on Return"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "This BM6 sensor is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "BM6 Pro Options",
+        "data": {
+          "battery_type": "Battery Chemistry Profile",
+          "soc_mode": "State of Charge Calculation",
+          "custom_v_100": "Custom 100% Voltage (V)",
+          "custom_v_0": "Custom 0% Voltage (V)",
+          "scan_interval": "Polling Interval in Range (seconds)",
+          "away_timeout": "Absence Timeout for Away State (seconds)",
+          "max_concurrent_ble": "Max Concurrent BLE Connections (1-3)",
+          "offline_mode": "Behavior While Away",
+          "history_sync": "Sync Offline Flash History on Return"
+        }
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "in_box": {
+        "name": "In Box"
+      },
+      "sulfation_risk": {
+        "name": "Sulfation Risk"
+      },
+      "charge_recommended": {
+        "name": "Charge Recommended"
+      }
+    },
+    "button": {
+      "sync_now": {
+        "name": "Sync Now"
+      }
+    },
+    "sensor": {
+      "voltage": {
+        "name": "Voltage"
+      },
+      "voltage_25c": {
+        "name": "Compensated Voltage (25°C)"
+      },
+      "soc": {
+        "name": "State of Charge"
+      },
+      "temperature": {
+        "name": "Temperature"
+      },
+      "state": {
+        "name": "State",
+        "state": {
+          "charging": "Charging",
+          "resting": "Resting",
+          "discharging": "Discharging",
+          "low": "Low",
+          "away": "Away",
+          "unknown": "Unknown"
+        }
+      },
+      "battery_advisory": {
+        "name": "Battery Advisory",
+        "state": {
+          "ok": "OK",
+          "charge_recommended": "Charge Recommended",
+          "charge_and_retest": "Charge & Retest",
+          "battery_degraded": "Battery Degraded",
+          "unknown": "Unknown"
+        }
+      },
+      "cranking_voltage": {
+        "name": "Cranking Voltage"
+      },
+      "cranking_duration": {
+        "name": "Cranking Duration"
+      },
+      "cranking_status": {
+        "name": "Cranking Status",
+        "state": {
+          "normal": "Normal",
+          "low": "Low",
+          "unknown": "Unknown"
+        }
+      },
+      "rssi": {
+        "name": "BLE Signal (RSSI)"
+      }
+    }
+  }
+}
