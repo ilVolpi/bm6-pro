@@ -106,6 +106,9 @@
           "unknown": "Unknown"
         }
       },
+      "cranking_timestamp": {
+        "name": "Last Cranking"
+      },
       "rssi": {
         "name": "BLE Signal (RSSI)"
       }

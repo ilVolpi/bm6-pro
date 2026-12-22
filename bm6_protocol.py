@@ -363,6 +363,8 @@ async def async_poll_bm6(
 
     device_flag = 0x01
     info_hex = ""
+    ping_hex = ""
+    mode_hex = ""
     history_hex_parts: list[str] = []
     waiting_history = False
     history_ack_seen = False
@@ -372,7 +374,7 @@ async def async_poll_bm6(
     live_packet: bytes | None = None
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
-        nonlocal device_flag, info_hex, history_ack_seen, collecting_history, collecting_crank, live_packet
+        nonlocal device_flag, info_hex, ping_hex, mode_hex, history_ack_seen, collecting_history, collecting_crank, live_packet
         plain = _decrypt_blocks(data)
         hex_str = plain.hex()
 
@@ -393,8 +395,10 @@ async def async_poll_bm6(
                 device_flag = plain[6]
             info_event.set()
         elif hex_str.startswith("d15502"):
+            ping_hex = hex_str
             ping_event.set()
         elif hex_str.startswith("d15508"):
+            mode_hex = hex_str
             mode_event.set()
         elif waiting_history and hex_str.startswith("d15505"):
             history_ack_seen = True
@@ -492,17 +496,25 @@ async def async_poll_bm6(
             device_flag,
         )
 
-        # 2. Ping
+        # 2. Ping (apply Android-matched pacing when fetching history)
+        if history_records > 0:
+            await asyncio.sleep(0.25)
         await _send(client, CMD_PING)
         await asyncio.wait_for(ping_event.wait(), timeout=2.5)
+        if history_records > 0:
+            _LOGGER.debug("[%s] d15502 raw=%s", ble_device.address, ping_hex)
+            await asyncio.sleep(0.08)
 
         # 3. Mode ack (verified same sequence as official app: d15508 before d15505/d15503)
         cmd_mode = bytes([0xD1, 0x55, 0x08, device_flag]) + b"\x00" * 12
         await _send(client, cmd_mode)
         try:
             await asyncio.wait_for(mode_event.wait(), timeout=1.5)
+            if history_records > 0:
+                _LOGGER.debug("[%s] d15508 raw=%s", ble_device.address, mode_hex)
         except (asyncio.TimeoutError, TimeoutError):
-            pass
+            if history_records > 0:
+                _LOGGER.debug("[%s] d15508 timeout (no reply)", ble_device.address)
 
         # 4. Offline flash history (two-step probe 10 -> target <= 80, matching official app)
         history_samples: list[HistorySample] = []

@@ -11,13 +11,13 @@ get_cranking_history:
         text:
     limit:
       name: Limit
-      description: Maximum number of most recent cranking events to return per vehicle (1-365).
+      description: Maximum number of most recent cranking events to return per vehicle (1-1460).
       required: false
       default: 20
       selector:
         number:
           min: 1
-          max: 365
+          max: 1460
           mode: box
     include_samples:
       name: Include Waveform Samples

@@ -106,6 +106,9 @@
           "unknown": "Sconosciuto"
         }
       },
+      "cranking_timestamp": {
+        "name": "Ultimo Avviamento"
+      },
       "rssi": {
         "name": "Segnale BLE (RSSI)"
       }

@@ -78,9 +78,9 @@ HISTORY_MAX_RECORDS = 80
 CRANKING_P3_STEP_SECONDS = 120
 
 # Persistent cranking archive (stored outside Recorder in .storage/)
-# 365 curves ~ 710 KB JSON (~1 year @ 1 start/day, ~6 months @ 2 starts/day)
+# 1460 curves ~ 2.5 MB JSON (~2 years @ 2 starts/day, ~4 years @ 1 start/day)
 STORAGE_VERSION = 1
-CRANKING_ARCHIVE_MAX = 365
+CRANKING_ARCHIVE_MAX = 1460
 
 # Events & Services
 EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"

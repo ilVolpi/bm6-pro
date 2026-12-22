@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -23,6 +24,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .bm6_protocol import BM6Telemetry, CrankingData
 from .const import ADVISORY_OPTIONS, DOMAIN, OFFLINE_MODE_UNAVAILABLE
@@ -46,6 +48,7 @@ async def async_setup_entry(
             BM6CrankingSensor(coordinator),
             BM6CrankingDurationSensor(coordinator),
             BM6CrankingStatusSensor(coordinator),
+            BM6CrankingTimestampSensor(coordinator),
             BM6RssiSensor(coordinator),
         ]
     )
@@ -407,6 +410,44 @@ class BM6CrankingStatusSensor(BM6BaseSensor):
             "cranking_status_code": c.status_code,
             "cranking_timestamp": c.timestamp.isoformat() if c.timestamp else None,
             "cranking_timestamp_source": c.timestamp_source,
+        }
+
+
+class BM6CrankingTimestampSensor(BM6BaseSensor):
+    """Timestamp of the last captured cranking event (renders relative age & exact datetime in HA)."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:clock-outline"
+
+    def __init__(self, coordinator: BM6ProCoordinator) -> None:
+        super().__init__(coordinator, "cranking_timestamp", "cranking_timestamp")
+
+    @property
+    def available(self) -> bool:
+        return True
+
+    @property
+    def native_value(self) -> datetime | None:
+        c = self.coordinator.last_cranking
+        if c is not None and c.timestamp is not None:
+            return c.timestamp
+        if isinstance(self._restored_value, str):
+            parsed = dt_util.parse_datetime(self._restored_value)
+            if parsed is not None:
+                return parsed
+        return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        c = self.coordinator.last_cranking
+        if c is None:
+            return {}
+        return {
+            "timestamp_source": c.timestamp_source,
+            "cranking_age_raw": c.header_p3,
+            "cranking_voltage": c.cranking_voltage,
+            "cranking_duration_ms": c.cranking_duration_ms,
+            "cranking_status": c.status,
         }
 
 

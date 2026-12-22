@@ -10,7 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 
-from .const import DOMAIN, SERVICE_GET_CRANKING_HISTORY
+from .const import CRANKING_ARCHIVE_MAX, DOMAIN, SERVICE_GET_CRANKING_HISTORY
 from .coordinator import BM6ProCoordinator
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
@@ -18,7 +18,7 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.B
 SERVICE_SCHEMA_CRANKING_HISTORY = vol.Schema(
     {
         vol.Optional("mac"): str,
-        vol.Optional("limit", default=20): vol.All(vol.Coerce(int), vol.Range(min=1, max=365)),
+        vol.Optional("limit", default=20): vol.All(vol.Coerce(int), vol.Range(min=1, max=CRANKING_ARCHIVE_MAX)),
         vol.Optional("include_samples", default=True): bool,
     }
 )
