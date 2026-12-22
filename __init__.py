@@ -10,7 +10,14 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 
-from .const import CRANKING_ARCHIVE_MAX, DOMAIN, SERVICE_GET_CRANKING_HISTORY
+from .const import (
+    CRANKING_ARCHIVE_MAX,
+    DOMAIN,
+    HISTORY_MAX_RECORDS,
+    HISTORY_PROTOCOL_MAX_RECORDS,
+    SERVICE_GET_CRANKING_HISTORY,
+    SERVICE_SYNC_NOW,
+)
 from .coordinator import BM6ProCoordinator
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
@@ -18,53 +25,94 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.B
 SERVICE_SCHEMA_CRANKING_HISTORY = vol.Schema(
     {
         vol.Optional("mac"): str,
-        vol.Optional("limit", default=20): vol.All(vol.Coerce(int), vol.Range(min=1, max=CRANKING_ARCHIVE_MAX)),
+        vol.Optional("limit", default=20): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=CRANKING_ARCHIVE_MAX)
+        ),
         vol.Optional("include_samples", default=True): bool,
+    }
+)
+
+SERVICE_SCHEMA_SYNC_NOW = vol.Schema(
+    {
+        vol.Optional("mac"): str,
+        vol.Optional("history_records", default=HISTORY_MAX_RECORDS): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=HISTORY_PROTOCOL_MAX_RECORDS)
+        ),
+        vol.Optional("import_to_recorder", default=False): bool,
     }
 )
 
 
 def _register_services(hass: HomeAssistant) -> None:
     """Register BM6 Pro domain services once."""
-    if hass.services.has_service(DOMAIN, SERVICE_GET_CRANKING_HISTORY):
-        return
+    if not hass.services.has_service(DOMAIN, SERVICE_GET_CRANKING_HISTORY):
 
-    async def _handle_get_cranking_history(call: ServiceCall) -> ServiceResponse:
-        target_mac = call.data.get("mac")
-        if isinstance(target_mac, str):
-            target_mac = target_mac.strip().upper()
-        limit = int(call.data.get("limit", 20))
-        include_samples = bool(call.data.get("include_samples", True))
+        async def _handle_get_cranking_history(call: ServiceCall) -> ServiceResponse:
+            target_mac = call.data.get("mac")
+            if isinstance(target_mac, str):
+                target_mac = target_mac.strip().upper()
+            limit = int(call.data.get("limit", 20))
+            include_samples = bool(call.data.get("include_samples", True))
 
-        domain_data = hass.data.get(DOMAIN, {})
-        vehicles: dict[str, Any] = {}
-        for item in domain_data.values():
-            if not isinstance(item, BM6ProCoordinator):
-                continue
-            if target_mac and item.mac != target_mac:
-                continue
-            await item._async_load_storage()  # noqa: SLF001
-            events = item.cranking_archive[-limit:]
-            if not include_samples:
-                events = [
-                    {k: v for k, v in ev.items() if k != "samples"}
-                    for ev in events
-                ]
-            vehicles[item.mac] = {
-                "vehicle_name": item.vehicle_name,
-                "count": len(events),
-                "total_archived": len(item.cranking_archive),
-                "events": events,
-            }
-        return {"vehicles": vehicles}
+            domain_data = hass.data.get(DOMAIN, {})
+            vehicles: dict[str, Any] = {}
+            for item in domain_data.values():
+                if not isinstance(item, BM6ProCoordinator):
+                    continue
+                if target_mac and item.mac != target_mac:
+                    continue
+                await item._async_load_storage()  # noqa: SLF001
+                events = item.cranking_archive[-limit:]
+                if not include_samples:
+                    events = [
+                        {k: v for k, v in ev.items() if k != "samples"}
+                        for ev in events
+                    ]
+                vehicles[item.mac] = {
+                    "vehicle_name": item.vehicle_name,
+                    "count": len(events),
+                    "total_archived": len(item.cranking_archive),
+                    "events": events,
+                }
+            return {"vehicles": vehicles}
 
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_GET_CRANKING_HISTORY,
-        _handle_get_cranking_history,
-        schema=SERVICE_SCHEMA_CRANKING_HISTORY,
-        supports_response=SupportsResponse.ONLY,
-    )
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_GET_CRANKING_HISTORY,
+            _handle_get_cranking_history,
+            schema=SERVICE_SCHEMA_CRANKING_HISTORY,
+            supports_response=SupportsResponse.ONLY,
+        )
+
+    if not hass.services.has_service(DOMAIN, SERVICE_SYNC_NOW):
+
+        async def _handle_sync_now(call: ServiceCall) -> ServiceResponse:
+            target_mac = call.data.get("mac")
+            if isinstance(target_mac, str):
+                target_mac = target_mac.strip().upper()
+            history_records = int(call.data.get("history_records", HISTORY_MAX_RECORDS))
+            import_to_recorder = bool(call.data.get("import_to_recorder", False))
+
+            domain_data = hass.data.get(DOMAIN, {})
+            results: dict[str, Any] = {}
+            for item in domain_data.values():
+                if not isinstance(item, BM6ProCoordinator):
+                    continue
+                if target_mac and item.mac != target_mac:
+                    continue
+                results[item.mac] = await item.async_manual_sync(
+                    history_records=history_records,
+                    import_to_recorder=import_to_recorder,
+                )
+            return {"results": results}
+
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_SYNC_NOW,
+            _handle_sync_now,
+            schema=SERVICE_SCHEMA_SYNC_NOW,
+            supports_response=SupportsResponse.OPTIONAL,
+        )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -92,8 +140,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         domain_data = hass.data.get(DOMAIN, {})
         coordinator = domain_data.pop(entry.entry_id, None)
         if isinstance(coordinator, BM6ProCoordinator):
+            await coordinator.async_persist_state()
             coordinator.async_shutdown_listeners()
         has_remaining = any(isinstance(v, BM6ProCoordinator) for v in domain_data.values())
-        if not has_remaining and hass.services.has_service(DOMAIN, SERVICE_GET_CRANKING_HISTORY):
-            hass.services.async_remove(DOMAIN, SERVICE_GET_CRANKING_HISTORY)
+        if not has_remaining:
+            for svc in (SERVICE_GET_CRANKING_HISTORY, SERVICE_SYNC_NOW):
+                if hass.services.has_service(DOMAIN, svc):
+                    hass.services.async_remove(DOMAIN, svc)
     return unload_ok

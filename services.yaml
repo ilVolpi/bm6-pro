@@ -26,3 +26,32 @@ get_cranking_history:
       default: true
       selector:
         boolean:
+
+sync_now:
+  name: Sync Now (Diagnostic / Custom History)
+  description: Force a serialized BLE poll with a configurable d15505 flash history record count (120 s/record) and return transfer integrity diagnostics.
+  fields:
+    mac:
+      name: MAC Address
+      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:A9:B7). Recommended to target a single vehicle when testing large history counts.
+      required: false
+      example: "3C:AB:72:EA:A9:B7"
+      selector:
+        text:
+    history_records:
+      name: History Records (120 s each)
+      description: Number of flash records to request (0 = skip history, 80 = 2h40m, 720 = 1 day, 5040 = 7 days, 21600 = 30 days, max 30000).
+      required: false
+      default: 80
+      selector:
+        number:
+          min: 0
+          max: 30000
+          mode: box
+    import_to_recorder:
+      name: Import to Recorder Statistics
+      description: Import full completed hours from the dump into Home Assistant Long-Term Statistics (default false for safe diagnostic tests).
+      required: false
+      default: false
+      selector:
+        boolean:

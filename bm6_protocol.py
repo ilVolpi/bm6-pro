@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
+import time
 from typing import Any
 
 from bleak.backends.device import BLEDevice
@@ -15,8 +16,10 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from .const import (
     BM6_AES_KEY,
     CRANKING_P3_STEP_SECONDS,
-    HISTORY_MAX_RECORDS,
+    HISTORY_INACTIVITY_TIMEOUT_S,
+    HISTORY_MAX_TOTAL_TIMEOUT_S,
     HISTORY_PROBE_RECORDS,
+    HISTORY_PROTOCOL_MAX_RECORDS,
     HISTORY_STEP_SECONDS,
     UUID_CHAR_NOTIFY,
     UUID_CHAR_WRITE,
@@ -39,10 +42,10 @@ def _build_history_cmd(record_count: int) -> bytes:
     Verified from HCI captures:
       10 records -> d1550500000000000a00000000000000
       24 records -> d1550500000000001800000000000000
+      80 records -> d1550500000000005000000000000000
       89 records -> d1550500000000005900000000000000
-    Counts > 127 (e.g. 150 = 0x96) are silently ignored by BM6 firmware.
     """
-    count = max(1, min(record_count, HISTORY_MAX_RECORDS))
+    count = max(1, min(record_count, HISTORY_PROTOCOL_MAX_RECORDS))
     return b"\xd1\x55\x05\x00\x00\x00\x00" + count.to_bytes(2, "big") + b"\x00" * 7
 
 
@@ -146,6 +149,47 @@ class HistorySample:
 
 
 @dataclass
+class HistoryTransferStats:
+    """Transfer integrity and diagnostic summary for a d15505 flash history read."""
+
+    requested: int
+    ack_count: int | None = None
+    chunks: int = 0
+    payload_bytes: int = 0
+    trailer_declared_bytes: int | None = None
+    expected_declared_bytes: int = 0
+    parsed_samples: int = 0
+    zero_words: int = 0
+    invalid_words: int = 0
+    marker_words: int = 0
+    elapsed_ms: int = 0
+    complete: bool = False
+    integrity_ok: bool = False
+    oldest_timestamp: str | None = None
+    newest_timestamp: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize stats to a compact JSON-safe dict."""
+        return {
+            "requested": self.requested,
+            "ack_count": self.ack_count,
+            "chunks": self.chunks,
+            "payload_bytes": self.payload_bytes,
+            "trailer_declared_bytes": self.trailer_declared_bytes,
+            "expected_declared_bytes": self.expected_declared_bytes,
+            "parsed_samples": self.parsed_samples,
+            "zero_words": self.zero_words,
+            "invalid_words": self.invalid_words,
+            "marker_words": self.marker_words,
+            "elapsed_ms": self.elapsed_ms,
+            "complete": self.complete,
+            "integrity_ok": self.integrity_ok,
+            "oldest_timestamp": self.oldest_timestamp,
+            "newest_timestamp": self.newest_timestamp,
+        }
+
+
+@dataclass
 class BM6Telemetry:
     """Complete telemetry snapshot read from a BM6 sensor."""
 
@@ -156,6 +200,7 @@ class BM6Telemetry:
     device_flag: int
     cranking: CrankingData | None = None
     history: list[HistorySample] = field(default_factory=list)
+    history_stats: HistoryTransferStats | None = None
 
 
 def _encrypt_block(plain: bytes) -> bytes:
@@ -260,29 +305,45 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
 
 def _parse_history_hex(
     hex_stream: str, reference_time: datetime
-) -> tuple[list[HistorySample], datetime | None]:
+) -> tuple[list[HistorySample], datetime | None, dict[str, int | None]]:
     """Parse buffered offline history records (1 step = 120s backwards from reference_time).
 
     Verified flags & markers:
       - 00000000: zero padding
       - 00000001 / 00010001: trip/event separator marker
-      - flag == 2: engine start / charging onset
-      - flag == 4: engine stop / trip end
+      - flag == 2: charging onset (engine or smart maintainer)
+      - flag == 4: charging/trip stop
+      - fffefe <uint24_be total_bytes>: transfer terminator (total_bytes == count*4 + 9)
     """
     end_marker = hex_stream.find("fffefe")
-    payload = hex_stream[:end_marker] if end_marker != -1 else hex_stream
+    trailer_declared_bytes: int | None = None
+    if end_marker != -1:
+        payload = hex_stream[:end_marker]
+        trailer_slice = hex_stream[end_marker + 6 : end_marker + 12]
+        if len(trailer_slice) == 6:
+            try:
+                trailer_declared_bytes = int(trailer_slice, 16)
+            except ValueError:
+                trailer_declared_bytes = None
+    else:
+        payload = hex_stream
+
     usable_len = (len(payload) // 8) * 8
 
     samples: list[HistorySample] = []
     step_index = 0
     last_marker_time: datetime | None = None
+    zero_words = 0
+    invalid_words = 0
+    marker_words = 0
 
     for i in range(0, usable_len, 8):
         word = payload[i : i + 8]
         if word == "00000000":
+            zero_words += 1
             continue
         if word in HISTORY_MARKERS:
-            # Only explicit 00010001 marks a cranking event; flag==2 also triggers on smart charger pulses
+            marker_words += 1
             if word == "00010001" and last_marker_time is None:
                 last_marker_time = reference_time - timedelta(
                     seconds=step_index * HISTORY_STEP_SECONDS
@@ -296,6 +357,7 @@ def _parse_history_hex(
 
         voltage = round(voltage_raw / 100.0, 2)
         if not (5.0 <= voltage <= 18.0 and 0 <= soc <= 100):
+            invalid_words += 1
             step_index += 1
             continue
 
@@ -314,7 +376,14 @@ def _parse_history_hex(
         step_index += 1
 
     samples.reverse()
-    return samples, last_marker_time
+    parse_meta: dict[str, int | None] = {
+        "payload_bytes": len(payload) // 2,
+        "trailer_declared_bytes": trailer_declared_bytes,
+        "zero_words": zero_words,
+        "invalid_words": invalid_words,
+        "marker_words": marker_words,
+    }
+    return samples, last_marker_time, parse_meta
 
 
 def _assign_cranking_timestamp(
@@ -356,6 +425,7 @@ async def async_poll_bm6(
     ping_event = asyncio.Event()
     mode_event = asyncio.Event()
     history_event = asyncio.Event()
+    history_chunk_event = asyncio.Event()
     crank_ack_event = asyncio.Event()
     crank_started_event = asyncio.Event()
     crank_done_event = asyncio.Event()
@@ -368,26 +438,44 @@ async def async_poll_bm6(
     history_hex_parts: list[str] = []
     waiting_history = False
     history_ack_seen = False
+    history_ack_count: int | None = None
     collecting_history = False
     crank_hex_parts: list[str] = []
     collecting_crank = False
     live_packet: bytes | None = None
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
-        nonlocal device_flag, info_hex, ping_hex, mode_hex, history_ack_seen, collecting_history, collecting_crank, live_packet
+        nonlocal device_flag, info_hex, ping_hex, mode_hex
+        nonlocal history_ack_seen, history_ack_count, collecting_history
+        nonlocal collecting_crank, live_packet
         plain = _decrypt_blocks(data)
         hex_str = plain.hex()
 
         if waiting_history:
-            _LOGGER.debug(
-                "[%s] d15505-rx raw_len=%d mod16=%d collecting=%s head=%s tail=%s",
-                ble_device.address,
-                len(data),
-                len(data) % 16,
-                collecting_history,
-                hex_str[:32],
-                hex_str[-16:] if len(hex_str) > 32 else "",
+            history_chunk_event.set()
+            chunk_no = len(history_hex_parts)
+            is_trailer = "fffefe" in hex_str or (
+                collecting_history
+                and history_hex_parts
+                and "fffefe" in (history_hex_parts[-1] + hex_str)
             )
+            if (
+                not collecting_history
+                or chunk_no < 3
+                or chunk_no % 50 == 0
+                or is_trailer
+                or (len(data) % 16 != 0)
+            ):
+                _LOGGER.debug(
+                    "[%s] d15505-rx chunk=%d raw_len=%d mod16=%d collecting=%s head=%s tail=%s",
+                    ble_device.address,
+                    chunk_no,
+                    len(data),
+                    len(data) % 16,
+                    collecting_history,
+                    hex_str[:32],
+                    hex_str[-16:] if len(hex_str) > 32 else "",
+                )
 
         if hex_str.startswith("d15501"):
             info_hex = hex_str
@@ -402,6 +490,8 @@ async def async_poll_bm6(
             mode_event.set()
         elif waiting_history and hex_str.startswith("d15505"):
             history_ack_seen = True
+            if len(plain) >= 5:
+                history_ack_count = int.from_bytes(plain[3:5], "big")
             collecting_history = True
         elif waiting_history and collecting_history:
             history_hex_parts.append(hex_str)
@@ -438,15 +528,23 @@ async def async_poll_bm6(
         await client.write_gatt_char(UUID_CHAR_WRITE, _encrypt_block(cmd), response=False)
 
     async def _fetch_history_once(
-        client: BleakClientWithServiceCache, count: int, wait_s: float
-    ) -> list[str]:
-        nonlocal waiting_history, history_ack_seen, collecting_history
+        client: BleakClientWithServiceCache,
+        count: int,
+        inactivity_s: float = HISTORY_INACTIVITY_TIMEOUT_S,
+        max_total_s: float = HISTORY_MAX_TOTAL_TIMEOUT_S,
+    ) -> tuple[list[str], int | None, bool, int]:
+        """Request `count` flash records using an inter-packet inactivity watchdog."""
+        nonlocal waiting_history, history_ack_seen, history_ack_count, collecting_history
         history_hex_parts.clear()
         history_event.clear()
+        history_chunk_event.clear()
         history_ack_seen = False
+        history_ack_count = None
         collecting_history = False
         waiting_history = True
         cmd_hist = _build_history_cmd(count)
+        t_start = time.monotonic()
+        deadline = t_start + max_total_s
         _LOGGER.debug(
             "[%s] d15505-tx count=%d hex=%s",
             ble_device.address,
@@ -455,17 +553,29 @@ async def async_poll_bm6(
         )
         try:
             await _send(client, cmd_hist)
-            await asyncio.wait_for(history_event.wait(), timeout=wait_s)
-            return list(history_hex_parts)
+            while not history_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"exceeded max total timeout ({max_total_s:.0f}s)")
+                await asyncio.wait_for(
+                    history_chunk_event.wait(),
+                    timeout=min(inactivity_s, remaining),
+                )
+                history_chunk_event.clear()
+            elapsed_ms = round((time.monotonic() - t_start) * 1000)
+            return list(history_hex_parts), history_ack_count, True, elapsed_ms
         except (asyncio.TimeoutError, TimeoutError):
+            elapsed_ms = round((time.monotonic() - t_start) * 1000)
             _LOGGER.debug(
-                "[%s] Timeout reading flash history count=%d (ack=%s, chunks=%d)",
+                "[%s] Timeout reading flash history count=%d after %dms (ack=%s ack_count=%s chunks=%d)",
                 ble_device.address,
                 count,
+                elapsed_ms,
                 history_ack_seen,
+                history_ack_count,
                 len(history_hex_parts),
             )
-            return []
+            return list(history_hex_parts), history_ack_count, False, elapsed_ms
         finally:
             waiting_history = False
             collecting_history = False
@@ -496,7 +606,7 @@ async def async_poll_bm6(
             device_flag,
         )
 
-        # 2. Ping (apply Android-matched pacing when fetching history)
+        # 2. Ping (Android-matched pacing when fetching flash history)
         if history_records > 0:
             await asyncio.sleep(0.25)
         await _send(client, CMD_PING)
@@ -516,30 +626,97 @@ async def async_poll_bm6(
             if history_records > 0:
                 _LOGGER.debug("[%s] d15508 timeout (no reply)", ble_device.address)
 
-        # 4. Offline flash history (two-step probe 10 -> target <= 80, matching official app)
+        # 4. Offline flash history (probe 10 -> target count, with inter-packet watchdog & integrity check)
         history_samples: list[HistorySample] = []
+        history_stats: HistoryTransferStats | None = None
         crank_ts_from_history: datetime | None = None
         if history_records > 0:
             await asyncio.sleep(0.08)
-            target_count = max(1, min(history_records, HISTORY_MAX_RECORDS))
+            target_count = max(1, min(history_records, HISTORY_PROTOCOL_MAX_RECORDS))
             probe_count = min(HISTORY_PROBE_RECORDS, target_count)
-            raw_parts = await _fetch_history_once(client, probe_count, wait_s=3.0)
-            if raw_parts and target_count > probe_count:
+            raw_parts, ack_cnt, complete, elapsed_ms = await _fetch_history_once(
+                client,
+                probe_count,
+                inactivity_s=HISTORY_INACTIVITY_TIMEOUT_S,
+                max_total_s=10.0,
+            )
+            final_requested = probe_count
+            if complete and raw_parts and target_count > probe_count:
                 await asyncio.sleep(0.08)
-                ext_parts = await _fetch_history_once(client, target_count, wait_s=5.0)
-                if ext_parts:
+                ext_parts, ext_ack, ext_complete, ext_ms = await _fetch_history_once(
+                    client,
+                    target_count,
+                    inactivity_s=HISTORY_INACTIVITY_TIMEOUT_S,
+                    max_total_s=HISTORY_MAX_TOTAL_TIMEOUT_S,
+                )
+                if ext_parts or ext_ack is not None:
                     raw_parts = ext_parts
+                    ack_cnt = ext_ack
+                    complete = ext_complete
+                    elapsed_ms = ext_ms
+                    final_requested = target_count
+                else:
+                    # Target request got no response at all: report failure accurately without hiding it
+                    final_requested = target_count
+                    ack_cnt = ext_ack
+                    complete = False
+                    elapsed_ms = ext_ms
+                    raw_parts = []
+
+            effective_count = ack_cnt if (ack_cnt is not None and ack_cnt > 0) else final_requested
+            expected_declared = effective_count * 4 + 9
 
             if raw_parts:
-                history_samples, crank_ts_from_history = _parse_history_hex(
+                history_samples, crank_ts_from_history, pmeta = _parse_history_hex(
                     "".join(raw_parts), reference_time
                 )
-                _LOGGER.debug(
-                    "[%s] d15505 requested=%d parsed=%d crank_ts=%s",
+                payload_bytes = int(pmeta["payload_bytes"] or 0)
+                trailer_bytes = pmeta["trailer_declared_bytes"]
+                integrity_ok = (
+                    complete
+                    and trailer_bytes == expected_declared
+                    and payload_bytes >= effective_count * 4
+                )
+                history_stats = HistoryTransferStats(
+                    requested=final_requested,
+                    ack_count=ack_cnt,
+                    chunks=len(raw_parts),
+                    payload_bytes=payload_bytes,
+                    trailer_declared_bytes=trailer_bytes,
+                    expected_declared_bytes=expected_declared,
+                    parsed_samples=len(history_samples),
+                    zero_words=int(pmeta["zero_words"] or 0),
+                    invalid_words=int(pmeta["invalid_words"] or 0),
+                    marker_words=int(pmeta["marker_words"] or 0),
+                    elapsed_ms=elapsed_ms,
+                    complete=complete,
+                    integrity_ok=integrity_ok,
+                    oldest_timestamp=history_samples[0].timestamp.isoformat() if history_samples else None,
+                    newest_timestamp=history_samples[-1].timestamp.isoformat() if history_samples else None,
+                )
+                _LOGGER.info(
+                    "[%s] d15505 requested=%d ack=%s parsed=%d chunks=%d bytes=%d trailer=%s/%d zeros=%d complete=%s integrity_ok=%s elapsed=%dms",
                     ble_device.address,
-                    target_count,
-                    len(history_samples),
-                    crank_ts_from_history.isoformat() if crank_ts_from_history else None,
+                    history_stats.requested,
+                    history_stats.ack_count,
+                    history_stats.parsed_samples,
+                    history_stats.chunks,
+                    history_stats.payload_bytes,
+                    history_stats.trailer_declared_bytes,
+                    history_stats.expected_declared_bytes,
+                    history_stats.zero_words,
+                    history_stats.complete,
+                    history_stats.integrity_ok,
+                    history_stats.elapsed_ms,
+                )
+            else:
+                history_stats = HistoryTransferStats(
+                    requested=final_requested,
+                    ack_count=ack_cnt,
+                    expected_declared_bytes=expected_declared,
+                    elapsed_ms=elapsed_ms,
+                    complete=False,
+                    integrity_ok=False,
                 )
 
         # 5. Cranking waveform (lightweight check on every poll; extended wait on return/sync)
@@ -631,6 +808,7 @@ async def async_poll_bm6(
             device_flag=device_flag,
             cranking=cranking_data,
             history=history_samples,
+            history_stats=history_stats,
         )
     finally:
         try:

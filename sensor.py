@@ -211,6 +211,7 @@ class BM6StateSensor(BM6BaseSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         t: BM6Telemetry | None = self.coordinator.last_valid_telemetry
+        stats = self.coordinator.last_history_stats
         return {
             "in_box": self.coordinator.is_in_box,
             "scanner_online": self.coordinator.scanner_online,
@@ -218,18 +219,13 @@ class BM6StateSensor(BM6BaseSensor):
             "battery_type": self.coordinator.battery_type,
             "soc_mode": self.coordinator.soc_mode,
             "bm6_charging_flag": t.charging_flag if t else None,
-            "last_poll_success": (
-                self.coordinator.last_poll_success.isoformat()
-                if self.coordinator.last_poll_success
-                else None
-            ),
             "last_history_sync": (
                 self.coordinator.last_history_sync.isoformat()
                 if self.coordinator.last_history_sync
                 else None
             ),
             "last_history_count": self.coordinator.last_history_count,
-            "history_samples": self.coordinator.last_history_samples,
+            "last_history_integrity_ok": stats.integrity_ok if stats else None,
             "consecutive_errors": self.coordinator.consecutive_errors,
         }
 

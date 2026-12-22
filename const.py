@@ -68,16 +68,20 @@ OFFLINE_MODE_HOLD = "hold_last"
 OFFLINE_MODE_UNAVAILABLE = "unavailable"
 DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
 
-# Flash history step (verified: 1 sample every 120 seconds)
-# Firmware rejects counts > 127 (observed 150 -> silent drop; official app uses probe 10 then <= 89)
+# Flash history step (verified: 1 sample every 120 seconds -> 30/hour, 720/day)
 HISTORY_STEP_SECONDS = 120
 HISTORY_PROBE_RECORDS = 10
-HISTORY_MAX_RECORDS = 80
+HISTORY_MAX_RECORDS = 80  # Conservative default cap for automatic syncs until flash ceiling is measured
+HISTORY_PROTOCOL_MAX_RECORDS = 30000  # Protocol uint16 ceiling for diagnostic/multi-week testing (~41 days)
+HISTORY_MIN_GAP_SECONDS = 600  # Skip startup history dump on routine HA restarts (< 10 min gap)
+HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every received chunk
+HISTORY_MAX_TOTAL_TIMEOUT_S = 60.0  # Overall upper bound for multi-week flash dumps
+HISTORY_MIN_SAMPLES_PER_HOUR = 20  # Require >= 20/30 samples to avoid partial-hour overwrites
 
 # Confirmed cranking header_p3 time unit: 120 seconds (2 minutes) per tick
 CRANKING_P3_STEP_SECONDS = 120
 
-# Persistent cranking archive (stored outside Recorder in .storage/)
+# Persistent cranking archive & presence state (stored outside Recorder in .storage/)
 # 1460 curves ~ 2.5 MB JSON (~2 years @ 2 starts/day, ~4 years @ 1 start/day)
 STORAGE_VERSION = 1
 CRANKING_ARCHIVE_MAX = 1460
@@ -85,6 +89,7 @@ CRANKING_ARCHIVE_MAX = 1460
 # Events & Services
 EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"
 SERVICE_GET_CRANKING_HISTORY = "get_cranking_history"
+SERVICE_SYNC_NOW = "sync_now"
 
 # Battery Health Advisory states
 ADVISORY_OK = "ok"
