@@ -28,29 +28,36 @@ get_cranking_history:
         boolean:
 
 sync_now:
-  name: Sync Now (Diagnostic / Custom History)
-  description: Force a serialized BLE poll with a configurable d15505 flash history record count (120 s/record) and return transfer integrity diagnostics.
+  name: Sync Now (Diagnostic / Full History)
+  description: Force a serialized BLE poll with a configurable d15505 flash history dump (up to full uint16 ceiling = 65535 records / ~91 days) and return integrity + wrap-around diagnostics.
   fields:
     mac:
       name: MAC Address
-      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:A9:B7). Recommended to target a single vehicle when testing large history counts.
+      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:CB:04). Recommended to target a single vehicle for large dumps.
       required: false
-      example: "3C:AB:72:EA:A9:B7"
+      example: "3C:AB:72:EA:CB:04"
       selector:
         text:
+    full_history:
+      name: Download Full Flash History (65535)
+      description: Override history_records and request the maximum uint16 count (65535 records = ~91 days) with automatic wrap-around and 0xFF truncation.
+      required: false
+      default: false
+      selector:
+        boolean:
     history_records:
       name: History Records (120 s each)
-      description: Number of flash records to request (0 = skip history, 80 = 2h40m, 720 = 1 day, 5040 = 7 days, 21600 = 30 days, max 30000).
+      description: Number of flash records to request when full_history is false (80 = 2h40m, 720 = 1d, 21600 = 30d, 32767 = 45.5d, 65535 = 91d).
       required: false
       default: 80
       selector:
         number:
           min: 0
-          max: 30000
+          max: 65535
           mode: box
     import_to_recorder:
       name: Import to Recorder Statistics
-      description: Import full completed hours from the dump into Home Assistant Long-Term Statistics (default false for safe diagnostic tests).
+      description: Import verified full completed hours into Home Assistant Long-Term Statistics (only executes when integrity_ok is true; default false for safe benchmarking).
       required: false
       default: false
       selector:

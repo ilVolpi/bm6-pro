@@ -71,12 +71,15 @@ DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
 # Flash history step (verified: 1 sample every 120 seconds -> 30/hour, 720/day)
 HISTORY_STEP_SECONDS = 120
 HISTORY_PROBE_RECORDS = 10
-HISTORY_MAX_RECORDS = 80  # Conservative default cap for automatic syncs until flash ceiling is measured
-HISTORY_PROTOCOL_MAX_RECORDS = 30000  # Protocol uint16 ceiling for diagnostic/multi-week testing (~41 days)
+HISTORY_MANUAL_BUTTON_RECORDS = 80  # Fast (~0.4s) default for the UI Sync Now button
+HISTORY_RETURN_MAX_RECORDS = 30000  # Field-verified non-wrapping cap (~41.6 days) for Away -> Home backfill
+HISTORY_PROTOCOL_MAX_RECORDS = 65535  # Full uint16 protocol ceiling (0xFFFF = ~91.02 days)
+HISTORY_MAX_RECORDS = HISTORY_RETURN_MAX_RECORDS  # Backward-compatible alias
 HISTORY_MIN_GAP_SECONDS = 600  # Skip startup history dump on routine HA restarts (< 10 min gap)
 HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every received chunk
-HISTORY_MAX_TOTAL_TIMEOUT_S = 60.0  # Overall upper bound for multi-week flash dumps
+HISTORY_MAX_TOTAL_TIMEOUT_S = 120.0  # Upper bound for full uint16 dumps even on weak RSSI
 HISTORY_MIN_SAMPLES_PER_HOUR = 20  # Require >= 20/30 samples to avoid partial-hour overwrites
+HISTORY_MAX_RETRIES = 2  # Retry failed/corrupted automatic backfill up to 2 times
 
 # Confirmed cranking header_p3 time unit: 120 seconds (2 minutes) per tick
 CRANKING_P3_STEP_SECONDS = 120

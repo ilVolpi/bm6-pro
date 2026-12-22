@@ -13,7 +13,7 @@ from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, Supp
 from .const import (
     CRANKING_ARCHIVE_MAX,
     DOMAIN,
-    HISTORY_MAX_RECORDS,
+    HISTORY_MANUAL_BUTTON_RECORDS,
     HISTORY_PROTOCOL_MAX_RECORDS,
     SERVICE_GET_CRANKING_HISTORY,
     SERVICE_SYNC_NOW,
@@ -35,7 +35,8 @@ SERVICE_SCHEMA_CRANKING_HISTORY = vol.Schema(
 SERVICE_SCHEMA_SYNC_NOW = vol.Schema(
     {
         vol.Optional("mac"): str,
-        vol.Optional("history_records", default=HISTORY_MAX_RECORDS): vol.All(
+        vol.Optional("full_history", default=False): bool,
+        vol.Optional("history_records", default=HISTORY_MANUAL_BUTTON_RECORDS): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=HISTORY_PROTOCOL_MAX_RECORDS)
         ),
         vol.Optional("import_to_recorder", default=False): bool,
@@ -90,7 +91,10 @@ def _register_services(hass: HomeAssistant) -> None:
             target_mac = call.data.get("mac")
             if isinstance(target_mac, str):
                 target_mac = target_mac.strip().upper()
-            history_records = int(call.data.get("history_records", HISTORY_MAX_RECORDS))
+            full_history = bool(call.data.get("full_history", False))
+            history_records = int(
+                call.data.get("history_records", HISTORY_MANUAL_BUTTON_RECORDS)
+            )
             import_to_recorder = bool(call.data.get("import_to_recorder", False))
 
             domain_data = hass.data.get(DOMAIN, {})
@@ -103,6 +107,7 @@ def _register_services(hass: HomeAssistant) -> None:
                 results[item.mac] = await item.async_manual_sync(
                     history_records=history_records,
                     import_to_recorder=import_to_recorder,
+                    full_history=full_history,
                 )
             return {"results": results}
 

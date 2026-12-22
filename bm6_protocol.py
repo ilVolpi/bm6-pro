@@ -160,8 +160,11 @@ class HistoryTransferStats:
     expected_declared_bytes: int = 0
     parsed_samples: int = 0
     zero_words: int = 0
+    ff_words: int = 0
     invalid_words: int = 0
     marker_words: int = 0
+    first_ff_record: int | None = None
+    wrap_detected_at_record: int | None = None
     elapsed_ms: int = 0
     complete: bool = False
     integrity_ok: bool = False
@@ -179,8 +182,11 @@ class HistoryTransferStats:
             "expected_declared_bytes": self.expected_declared_bytes,
             "parsed_samples": self.parsed_samples,
             "zero_words": self.zero_words,
+            "ff_words": self.ff_words,
             "invalid_words": self.invalid_words,
             "marker_words": self.marker_words,
+            "first_ff_record": self.first_ff_record,
+            "wrap_detected_at_record": self.wrap_detected_at_record,
             "elapsed_ms": self.elapsed_ms,
             "complete": self.complete,
             "integrity_ok": self.integrity_ok,
@@ -303,13 +309,64 @@ def _parse_cranking_hex(hex_stream: str) -> CrankingData | None:
     )
 
 
+def _detect_ring_wrap(payload_hex: str) -> int | None:
+    """Detect circular flash wrap-around by locating a repeated high-entropy block
+    and confirming full-overlap equality from the start of the dump.
+
+    Returns the ring buffer period in 4-byte records if a genuine wrap-around is detected,
+    else None. Guards against both flat resting plateaus and periodic smart-charger cycles.
+    """
+    total_words = len(payload_hex) // 8
+    window_words = 60
+    min_period_words = 3600  # >= 5 days (avoids 24h / OptiMate cycle false positives)
+    if total_words < min_period_words + window_words:
+        return None
+
+    max_anchor = min(total_words - min_period_words - window_words, 4000)
+    for anchor in range(0, max_anchor + 1, 20):
+        start_c = anchor * 8
+        block = payload_hex[start_c : start_c + window_words * 8]
+        distinct = {
+            block[j : j + 8]
+            for j in range(0, len(block), 8)
+            if block[j : j + 8] not in ("00000000", "ffffffff")
+        }
+        if len(distinct) < 4:
+            continue
+
+        search_from = (anchor + min_period_words) * 8
+        while True:
+            pos = payload_hex.find(block, search_from)
+            if pos == -1:
+                break
+            if pos % 8 == 0:
+                period = (pos // 8) - anchor
+                # Verify that the wrapped tail matches the start of the buffer (>= 98% over up to 240 words)
+                overlap = min(total_words - period, 240)
+                if overlap >= window_words:
+                    matches = sum(
+                        1
+                        for k in range(overlap)
+                        if payload_hex[k * 8 : (k + 1) * 8]
+                        == payload_hex[(period + k) * 8 : (period + k + 1) * 8]
+                    )
+                    if matches / overlap >= 0.98:
+                        return period
+            search_from = pos + 8
+        # Checked a high-entropy anchor across the entire buffer without confirming a ring wrap
+        return None
+
+    return None
+
+
 def _parse_history_hex(
     hex_stream: str, reference_time: datetime
 ) -> tuple[list[HistorySample], datetime | None, dict[str, int | None]]:
     """Parse buffered offline history records (1 step = 120s backwards from reference_time).
 
     Verified flags & markers:
-      - 00000000: zero padding
+      - 00000000: zero padding / event gap
+      - ffffffff: erased / unwritten flash word
       - 00000001 / 00010001: trip/event separator marker
       - flag == 2: charging onset (engine or smart maintainer)
       - flag == 4: charging/trip stop
@@ -329,18 +386,34 @@ def _parse_history_hex(
         payload = hex_stream
 
     usable_len = (len(payload) // 8) * 8
+    raw_payload_bytes = len(payload) // 2
+
+    # Detect erased flash boundary (4+ consecutive 0xFFFFFFFF words) & ring-buffer wrap-around
+    first_ff_record: int | None = None
+    ff_run_pos = payload.find("ffffffff" * 4)
+    if ff_run_pos != -1 and ff_run_pos % 8 == 0:
+        first_ff_record = ff_run_pos // 8
+
+    wrap_detected_at = _detect_ring_wrap(payload[:usable_len])
+    parse_limit_len = usable_len
+    if wrap_detected_at is not None:
+        parse_limit_len = min(parse_limit_len, wrap_detected_at * 8)
 
     samples: list[HistorySample] = []
     step_index = 0
     last_marker_time: datetime | None = None
     zero_words = 0
+    ff_words = 0
     invalid_words = 0
     marker_words = 0
 
-    for i in range(0, usable_len, 8):
+    for i in range(0, parse_limit_len, 8):
         word = payload[i : i + 8]
         if word == "00000000":
             zero_words += 1
+            continue
+        if word == "ffffffff":
+            ff_words += 1
             continue
         if word in HISTORY_MARKERS:
             marker_words += 1
@@ -377,11 +450,14 @@ def _parse_history_hex(
 
     samples.reverse()
     parse_meta: dict[str, int | None] = {
-        "payload_bytes": len(payload) // 2,
+        "payload_bytes": raw_payload_bytes,
         "trailer_declared_bytes": trailer_declared_bytes,
         "zero_words": zero_words,
+        "ff_words": ff_words,
         "invalid_words": invalid_words,
         "marker_words": marker_words,
+        "first_ff_record": first_ff_record,
+        "wrap_detected_at_record": wrap_detected_at,
     }
     return samples, last_marker_time, parse_meta
 
@@ -686,8 +762,11 @@ async def async_poll_bm6(
                     expected_declared_bytes=expected_declared,
                     parsed_samples=len(history_samples),
                     zero_words=int(pmeta["zero_words"] or 0),
+                    ff_words=int(pmeta["ff_words"] or 0),
                     invalid_words=int(pmeta["invalid_words"] or 0),
                     marker_words=int(pmeta["marker_words"] or 0),
+                    first_ff_record=pmeta["first_ff_record"],
+                    wrap_detected_at_record=pmeta["wrap_detected_at_record"],
                     elapsed_ms=elapsed_ms,
                     complete=complete,
                     integrity_ok=integrity_ok,
@@ -695,7 +774,7 @@ async def async_poll_bm6(
                     newest_timestamp=history_samples[-1].timestamp.isoformat() if history_samples else None,
                 )
                 _LOGGER.info(
-                    "[%s] d15505 requested=%d ack=%s parsed=%d chunks=%d bytes=%d trailer=%s/%d zeros=%d complete=%s integrity_ok=%s elapsed=%dms",
+                    "[%s] d15505 requested=%d ack=%s parsed=%d chunks=%d bytes=%d trailer=%s/%d zeros=%d ff=%d first_ff=%s wrap_at=%s complete=%s integrity_ok=%s elapsed=%dms",
                     ble_device.address,
                     history_stats.requested,
                     history_stats.ack_count,
@@ -705,6 +784,9 @@ async def async_poll_bm6(
                     history_stats.trailer_declared_bytes,
                     history_stats.expected_declared_bytes,
                     history_stats.zero_words,
+                    history_stats.ff_words,
+                    history_stats.first_ff_record,
+                    history_stats.wrap_detected_at_record,
                     history_stats.complete,
                     history_stats.integrity_ok,
                     history_stats.elapsed_ms,
