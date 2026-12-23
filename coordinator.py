@@ -70,6 +70,7 @@ from .const import (
     DEFAULT_SOC_MODE,
     DOMAIN,
     EVENT_CRANKING_RECORDED,
+    HISTORY_FULL_RECORDS,
     HISTORY_MANUAL_BUTTON_RECORDS,
     HISTORY_MAX_RETRIES,
     HISTORY_MIN_GAP_SECONDS,
@@ -423,7 +424,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.last_imported_hours = 0
 
         if full_history:
-            self._pending_history_records = HISTORY_PROTOCOL_MAX_RECORDS
+            self._pending_history_records = HISTORY_FULL_RECORDS
             self._pending_history_force = True
             self._pending_history_import = bool(import_to_recorder)
         elif history_records is not None:
