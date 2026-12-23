@@ -11,9 +11,9 @@ get_cranking_history:
           integration: bm6_pro
     mac:
       name: MAC Address (Optional Override)
-      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:CB:04). Used if Vehicle is not selected.
+      description: Optional BM6 MAC address (e.g. AA:BB:CC:DD:EE:FF). Used if Vehicle is not selected.
       required: false
-      example: "3C:AB:72:EA:CB:04"
+      example: "AA:BB:CC:DD:EE:FF"
       selector:
         text:
     limit:
@@ -47,9 +47,9 @@ sync_now:
           integration: bm6_pro
     mac:
       name: MAC Address (Optional Override)
-      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:CB:04). Used if Vehicle is not selected.
+      description: Optional BM6 MAC address (e.g. AA:BB:CC:DD:EE:FF). Used if Vehicle is not selected.
       required: false
-      example: "3C:AB:72:EA:CB:04"
+      example: "AA:BB:CC:DD:EE:FF"
       selector:
         text:
     full_history:

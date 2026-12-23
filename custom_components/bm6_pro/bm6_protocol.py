@@ -482,7 +482,7 @@ def _assign_cranking_timestamp(
 ) -> None:
     """Resolve cranking event timestamp with explicit provenance.
 
-    Calibrated empirically against Kangoo (p3=10 -> 20 min) and Silver Wing (p3=2 -> 4 min):
+    Calibrated empirically across multiple BM6 units (p3=10 -> 20 min, p3=2 -> 4 min):
     1 tick of header_p3 = 120 seconds (2 minutes).
     """
     if cranking.header_p3 == 0:

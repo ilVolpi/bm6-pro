@@ -2,7 +2,7 @@
 
 DOMAIN = "bm6_pro"
 
-# Shared BLE semaphore key (shared with zoe_obd when serialized at 1 slot)
+# Shared BLE semaphore key (coordinates serialized access across local BLE integrations on the same proxy)
 SHARED_BLE_SEMAPHORE_KEY = "box_ble_shared_semaphore"
 
 # GATT Service & Characteristics
@@ -34,7 +34,7 @@ DEFAULT_SCAN_INTERVAL = 300  # 5 minutes default to avoid proxy contention
 DEFAULT_AWAY_TIMEOUT = 180  # 3 minutes without BLE presence -> away
 DEFAULT_HISTORY_SYNC = True
 DEFAULT_RAW_HISTORY_DUMP = False  # Opt-in compressed raw d15505 dump archive
-DEFAULT_MAX_CONCURRENT_BLE = 1  # Serialized BLE default (shared with zoe_obd on ESP32 proxy)
+DEFAULT_MAX_CONCURRENT_BLE = 1  # Serialized BLE default to prevent ESP32 Bluetooth Proxy contention
 DEFAULT_CUSTOM_V_100 = 12.89
 DEFAULT_CUSTOM_V_0 = 11.90
 
@@ -203,3 +203,9 @@ DRIFT_SLOW_MAX_SLOPE_V_PER_H = -0.0002 # Minimum negative slope (~ -5 mV/day)
 
 # Cranking Status states (separate from charge traffic light)
 CRANKING_STATUS_OPTIONS = ["normal", "low", "degraded", "unknown"]
+
+# Custom Sidebar Panel constants
+PANEL_URL_PATH = "bm6-pro"
+PANEL_TITLE = "BM6 Pro"
+PANEL_ICON = "mdi:car-battery"
+STATIC_URL_PATH = "/bm6_pro_static"

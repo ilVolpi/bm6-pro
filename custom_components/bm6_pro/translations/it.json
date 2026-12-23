@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Aggiungi sensore BM6 Pro",
-        "description": "Configura un sensore batteria BM6 con concorrenza BLE seriale, presenza in box, cattura avviamenti, storico offline e stato salute batteria.",
+        "description": "Configura un sensore batteria BM6 con concorrenza BLE seriale, presenza in portata, cattura avviamenti, storico offline e avvisi batteria.",
         "data": {
           "mac": "Dispositivo BM6 (MAC Address)",
           "name": "Nome Veicolo",
@@ -11,10 +11,10 @@
           "soc_mode": "Calcolo Percentuale Carica (SoC)",
           "custom_v_100": "Tensione 100% Personalizzata (V)",
           "custom_v_0": "Tensione 0% Personalizzata (V)",
-          "scan_interval": "Intervallo polling in box (secondi)",
-          "away_timeout": "Timeout assenza per Fuori Box (secondi)",
+          "scan_interval": "Intervallo polling in portata (secondi)",
+          "away_timeout": "Timeout assenza per Fuori portata (secondi)",
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
-          "offline_mode": "Comportamento quando Fuori Box",
+          "offline_mode": "Comportamento quando Fuori portata",
           "history_sync": "Scarica storico offline al rientro"
         }
       },
@@ -45,10 +45,10 @@
           "soc_mode": "Calcolo Percentuale Carica (SoC)",
           "custom_v_100": "Tensione 100% Personalizzata (V)",
           "custom_v_0": "Tensione 0% Personalizzata (V)",
-          "scan_interval": "Intervallo polling in box (secondi)",
-          "away_timeout": "Timeout assenza per Fuori Box (secondi)",
+          "scan_interval": "Intervallo polling in portata (secondi)",
+          "away_timeout": "Timeout assenza per Fuori portata (secondi)",
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
-          "offline_mode": "Comportamento quando Fuori Box",
+          "offline_mode": "Comportamento quando Fuori portata",
           "history_sync": "Scarica storico offline al rientro",
           "raw_history_dump": "Archivia dump flash grezzi (.json.gz fuori da /www/)"
         },
@@ -87,7 +87,7 @@
           "resting": "Riposo",
           "discharging": "In Scarica",
           "low": "Bassa",
-          "away": "Fuori Box",
+          "away": "Fuori portata",
           "unknown": "Sconosciuto"
         }
       },

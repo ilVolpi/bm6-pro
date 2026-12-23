@@ -2,6 +2,19 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.7.0] - 2026-12-23 (First Public `main` Pre-Release)
+### Added
+- **Built-In `BM6 Pro` Sidebar Panel (`frontend.py`, `frontend/bm6-pro-panel.js`):** Automatically registers a zero-dependency ES Module Home Assistant sidebar dashboard (`mdi:car-battery`, default ON, hideable per-user via HA's native sidebar customization, and auto-unregistered when the last vehicle is removed).
+  - **Fleet Summary Bar:** Live counts of configured vehicles, in-range, charging, and attention alerts.
+  - **4-Color Traffic-Light Advisory Banner:** Dynamic Green / Yellow / Red / Purple status with localized reasons and proactive ETA estimates.
+  - **Chemistry-Calibrated SVG Voltage Gauge:** Semi-circular gauge whose colored arcs automatically match each vehicle's battery profile thresholds (`Lead-Acid`, `AGM`, `EFB`, `GEL`, `LiFePO4`, `Custom`), paired with SoC bar, Temperature, State, and Drift/Lockout tiles.
+  - **Interactive Recorder/LTS Voltage Trend (`24h` / `7d` / `30d`):** Backed by a dedicated `bm6_pro/history` WebSocket API reading Recorder short-term (`5minute`) and Long-Term (`hour`) mean/min/max statistics with Yellow/Red reference lines and hover tooltips.
+  - **Interactive 100 Hz Cranking Waveform Viewer:** Plots `d15503` starter dips (`10 ms/sample`) with `9.6 V` threshold line, dip marker, hover tooltip, and a dropdown selector to inspect up to the last 30 archived starts from `.storage/`.
+  - **Native HA UX:** Full Light/Dark theme support, English/Italian localization, mobile `<ha-menu-button>`, live state updates, per-vehicle `Sync` and global `Sync All` actions.
+- **Authenticated WebSocket API (`frontend.py`):** Added `bm6_pro/dashboard` and `bm6_pro/history` commands backed directly by EntityRegistry, DeviceRegistry, coordinator state, `.storage/` archive, and HA Recorder statistics.
+### Changed
+- **Public Pre-Release Hygiene:** Removed personal example MAC addresses and private vehicle names from `services.yaml`, `README.md`, `bm6_protocol.py`, `const.py`, and `coordinator.py`; generalized Italian UI translations (`in portata` / `Fuori portata`); added `frontend`, `http`, `panel_custom`, and `websocket_api` to `manifest.json` dependencies.
+
 ## [0.6.0] - 2026-12-23
 ### Breaking Changes
 - **Consolidated Redundant Alerts:** Removed the redundant `Sulfation Risk` and `Charge Recommended` binary sensors (automatically cleaned up from the Entity Registry on startup) and consolidated all charge/sulfation urgency into the single 4-level traffic-light **`Battery Advisory`** sensor.

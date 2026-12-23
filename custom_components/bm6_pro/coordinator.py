@@ -909,7 +909,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self.async_set_updated_data(self.last_valid_telemetry)
 
     def get_ble_semaphore(self) -> asyncio.Semaphore:
-        """Return BLE semaphore (shared with zoe_obd when any BM6 entry enforces 1 slot).
+        """Return BLE semaphore (shared globally across local BLE integrations when 1 slot is enforced).
 
         Never recreates an active semaphore at runtime to avoid breaking mutual exclusion.
         """

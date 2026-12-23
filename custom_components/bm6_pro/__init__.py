@@ -22,6 +22,7 @@ from .const import (
     SERVICE_SYNC_NOW,
 )
 from .coordinator import BM6ProCoordinator
+from .frontend import async_register_frontend, async_unregister_frontend
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -177,6 +178,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = BM6ProCoordinator(hass, entry)
     domain_data[entry.entry_id] = coordinator
     _register_services(hass)
+    await async_register_frontend(hass, str(domain_data.get("_version", "0.7.0")))
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
 
     # v0.6.0 migration: remove deprecated redundant binary sensors superseded by 4-level Battery Advisory
@@ -222,6 +224,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator.async_shutdown_listeners()
         has_remaining = any(isinstance(v, BM6ProCoordinator) for v in domain_data.values())
         if not has_remaining:
+            async_unregister_frontend(hass)
             domain_data.pop("_version_logged", None)
             for svc in (SERVICE_GET_CRANKING_HISTORY, SERVICE_SYNC_NOW):
                 if hass.services.has_service(DOMAIN, svc):
