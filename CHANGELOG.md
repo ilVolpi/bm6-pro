@@ -2,6 +2,14 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.7.2] - 2026-12-23
+### Fixed
+- **Voltage History Chart Accuracy While Away / Offline (`frontend.py`, `bm6-pro-panel.js`):** When `offline_mode: hold_last` keeps sensors available while a vehicle is Away or the BLE proxy is offline, Home Assistant Recorder continues logging synthetic flat statistics. `bm6_pro/history` now trims points strictly at the last real BLE poll timestamp (`data_timestamp`), and the panel plots the full `24h / 7d / 30d` window up to `now` with a shaded dashed trailing gap (`No live data`) instead of drawing a misleading flat line up to the current minute.
+- **Away → Home Flash Backfill Overwriting Synthetic `hold_last` Hours (`coordinator.py`):** Automatic gap backfills (`Away → Home` and startup downtime) now overwrite synthetic flat Recorder LTS hours strictly inside the bounded `[gap_start_hour, current_hour)` interval using verified `integrity_ok` `d15505` flash samples, while keeping all earlier live hours untouched.
+- **Manual `Sync Now` Diagnostics When Away / Proxy Offline (`coordinator.py`):** Emits an explicit `WARNING` log and returns `skipped_reason` (`away` / `proxy_offline`) when `bm6_pro.sync_now` or the `Sync` button is invoked on a vehicle that is not currently heard by any BLE proxy (regular periodic background polls remain quiet at `DEBUG`).
+### Improved
+- **README One-Click Badges (`README.md`, `blueprints/automation/bm6_pro_battery_alert.yaml`):** Switched Blueprint import link and `source_url` to the direct `raw.githubusercontent.com` URL (with copyable direct URL), and added the official *My Home Assistant* one-click **Open in HACS** repository badge.
+
 ## [0.7.1] - 2026-12-23 (Public `main` Pre-Release)
 ### Added
 - **Official Multi-Vehicle Alert Blueprint (`blueprints/automation/bm6_pro_battery_alert.yaml`):** One-click importable Home Assistant Blueprint (badge added to `README.md`) covering all BM6 vehicles in a single automation:

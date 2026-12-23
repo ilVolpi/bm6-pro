@@ -6,7 +6,7 @@
 
 A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
 
-> **Pre-Release (`v0.7.1`):** Public pre-release on `main` including the built-in `BM6 Pro` sidebar dashboard and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
+> **Release (`v0.7.2`):** Includes the built-in `BM6 Pro` sidebar dashboard and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 
@@ -41,7 +41,10 @@ When at least one BM6 sensor is configured, **BM6 Pro** automatically appears in
 
 Instead of creating manual automations for each vehicle, import the official **Multi-Vehicle Battery & Cranking Alert Blueprint** directly into Home Assistant:
 
-[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FilVolpi%2Fbm6-pro%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fbm6_pro_battery_alert.yaml)
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fraw.githubusercontent.com%2FilVolpi%2Fbm6-pro%2Fmain%2Fblueprints%2Fautomation%2Fbm6_pro_battery_alert.yaml)
+
+Direct raw Blueprint URL (for manual import in **Settings → Automations & Scenes → Blueprints → Import Blueprint**):
+`https://raw.githubusercontent.com/ilVolpi/bm6-pro/main/blueprints/automation/bm6_pro_battery_alert.yaml`
 
 **What it handles with a single automation:**
 - Monitors **all selected BM6 vehicles** via their `Battery Advisory` sensors (`Yellow` / `Red` / `Purple` configurable threshold), ignoring startup and proxy-offline `unavailable` noise.
@@ -108,11 +111,15 @@ Fired whenever a new (non-duplicate) cranking event is captured, carrying voltag
 - **Home Assistant:** `2025.11.0` or newer
 - **Bluetooth:** Local Bluetooth adapter or ESPHome Bluetooth Proxy (`connectable: true`)
 
-### Option 1: HACS (Custom Repository)
+### Option 1: HACS (Recommended)
+
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=ilVolpi&repository=bm6-pro&category=integration)
+
+Or add manually in HACS:
 1. Open **HACS** in Home Assistant.
 2. Open the top-right menu (`⋮`) → **Custom repositories**.
 3. Add `https://github.com/ilVolpi/bm6-pro` with category **Integration**.
-4. Search for **BM6 Pro Battery Monitor**, install it (enable *Show beta versions* for pre-releases if needed), and restart Home Assistant.
+4. Search for **BM6 Pro Battery Monitor**, install it, and restart Home Assistant.
 
 ### Option 2: Manual Installation
 1. Copy `custom_components/bm6_pro` into your Home Assistant `/config/custom_components/` directory.

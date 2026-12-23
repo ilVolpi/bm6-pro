@@ -7,7 +7,7 @@ blueprint:
     auto-clears notifications when a battery returns to OK, and opens the built-in
     BM6 Pro dashboard on tap.
   domain: automation
-  source_url: https://github.com/ilVolpi/bm6-pro/blob/main/blueprints/automation/bm6_pro_battery_alert.yaml
+  source_url: https://raw.githubusercontent.com/ilVolpi/bm6-pro/main/blueprints/automation/bm6_pro_battery_alert.yaml
   homeassistant:
     min_version: 2025.11.0
   input:

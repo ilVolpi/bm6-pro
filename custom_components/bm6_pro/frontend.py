@@ -104,6 +104,36 @@ def _read_state_float(hass: HomeAssistant, entity_id: str | None) -> tuple[float
         return None, None
 
 
+def _compute_freshness(
+    coordinator: BM6ProCoordinator,
+    voltage: float | None,
+    data_ts: datetime | None,
+    now: datetime,
+) -> tuple[bool, str | None, int | None]:
+    """Return (is_live, stale_reason, data_age_s) consistently for dashboard and history."""
+    scan_interval_s = (
+        int(coordinator.update_interval.total_seconds())
+        if coordinator.update_interval
+        else DEFAULT_SCAN_INTERVAL
+    )
+    stale_after_s = max(scan_interval_s * 2 + 60, 720)
+    data_age_s: int | None = None
+    if data_ts is not None:
+        data_age_s = max(0, int((now - dt_util.as_utc(data_ts)).total_seconds()))
+
+    if voltage is None:
+        return False, "no_data", data_age_s
+    if not coordinator.scanner_online:
+        return False, "proxy_offline", data_age_s
+    if not coordinator.is_in_box:
+        return False, "away", data_age_s
+    if coordinator.consecutive_errors > 0:
+        return False, "read_error", data_age_s
+    if data_age_s is None or data_age_s > stale_after_s:
+        return False, "outdated", data_age_s
+    return True, None, data_age_s
+
+
 def _normalize_cranking_entry(entry: dict[str, Any], charge_th: float) -> dict[str, Any]:
     """Ensure legacy archived cranking dicts expose pre_crank_voltage, voltage_drop & computed_status."""
     item = dict(entry)
@@ -192,34 +222,9 @@ async def _serialize_vehicle(
             if adv_st and adv_st.state in ADVISORY_COLORS and adv_st.state != ADVISORY_UNKNOWN:
                 advisory = adv_st.state
 
-    scan_interval_s = (
-        int(coordinator.update_interval.total_seconds())
-        if coordinator.update_interval
-        else DEFAULT_SCAN_INTERVAL
+    is_live, stale_reason, data_age_s = _compute_freshness(
+        coordinator, voltage, data_ts, now
     )
-    stale_after_s = max(scan_interval_s * 2 + 60, 720)
-    data_age_s: int | None = None
-    if data_ts is not None:
-        data_age_s = max(0, int((now - dt_util.as_utc(data_ts)).total_seconds()))
-
-    if voltage is None:
-        is_live = False
-        stale_reason: str | None = "no_data"
-    elif not coordinator.scanner_online:
-        is_live = False
-        stale_reason = "proxy_offline"
-    elif not coordinator.is_in_box:
-        is_live = False
-        stale_reason = "away"
-    elif coordinator.consecutive_errors > 0:
-        is_live = False
-        stale_reason = "read_error"
-    elif data_age_s is None or data_age_s > stale_after_s:
-        is_live = False
-        stale_reason = "outdated"
-    else:
-        is_live = True
-        stale_reason = None
 
     c = coordinator.last_cranking
     latest_cranking: dict[str, Any] | None = None
@@ -316,7 +321,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, and cranking data for all BM6 vehicles."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.1"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.2"))
     connection.send_result(
         msg["id"],
         {
@@ -339,7 +344,7 @@ async def ws_bm6_history(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return Recorder/LTS voltage trend series (mean/min/max) for a vehicle and time window."""
+    """Return Recorder/LTS voltage trend series trimmed at real data_timestamp when stale/away."""
     mac = str(msg["mac"]).strip().upper()
     range_key = str(msg.get("range", "24h"))
     delta, primary_period, fallback_period = RANGE_CONFIG[range_key]
@@ -349,14 +354,47 @@ async def ws_bm6_history(
         connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
         return
 
-    ent_reg = er.async_get(hass)
-    voltage_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}_voltage")
-    if not voltage_eid:
-        connection.send_result(msg["id"], {"mac": mac, "range": range_key, "points": []})
-        return
+    await coord._async_load_storage()  # noqa: SLF001
 
     end_time = dt_util.utcnow()
     start_time = end_time - delta
+    window_start_ms = int(start_time.timestamp() * 1000)
+    window_end_ms = int(end_time.timestamp() * 1000)
+
+    ent_reg = er.async_get(hass)
+    voltage_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{mac}_voltage")
+
+    live_v = coord.last_valid_telemetry.voltage if coord.last_valid_telemetry else None
+    data_ts = coord.last_poll_success
+    if live_v is None and voltage_eid:
+        live_v, v_ts = _read_state_float(hass, voltage_eid)
+        if data_ts is None:
+            data_ts = coord.last_seen or v_ts
+
+    is_live, stale_reason, _ = _compute_freshness(coord, live_v, data_ts, end_time)
+    # When offline_mode=hold_last keeps the sensor available while Away/Proxy Offline,
+    # HA Recorder writes flat synthetic statistics past data_ts. Trim them at data_ts
+    # so the chart ends honestly at the last real BLE reading and leaves a visible gap.
+    cutoff_ms: int | None = None
+    if not is_live and data_ts is not None:
+        cutoff_ms = int(dt_util.as_utc(data_ts).timestamp() * 1000)
+
+    if not voltage_eid:
+        connection.send_result(
+            msg["id"],
+            {
+                "mac": mac,
+                "range": range_key,
+                "period": primary_period,
+                "window_start_ms": window_start_ms,
+                "window_end_ms": window_end_ms,
+                "cutoff_ms": cutoff_ms,
+                "is_live": is_live,
+                "stale_reason": stale_reason,
+                "points": [],
+            },
+        )
+        return
 
     points: list[dict[str, Any]] = []
     period_used = primary_period
@@ -392,6 +430,8 @@ async def ws_bm6_history(
             mean_v = row.get("mean")
             if t_ms is None or mean_v is None:
                 continue
+            if cutoff_ms is not None and t_ms > cutoff_ms:
+                continue
             min_v = row.get("min", mean_v)
             max_v = row.get("max", mean_v)
             points.append(
@@ -411,6 +451,11 @@ async def ws_bm6_history(
             "mac": mac,
             "range": range_key,
             "period": period_used,
+            "window_start_ms": window_start_ms,
+            "window_end_ms": window_end_ms,
+            "cutoff_ms": cutoff_ms,
+            "is_live": is_live,
+            "stale_reason": stale_reason,
             "points": points,
         },
     )

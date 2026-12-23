@@ -253,6 +253,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._history_retry_count: int = 0
         self._pending_cranking_check: bool = True
         self._manual_sync_lock = asyncio.Lock()
+        self._manual_sync_pending: bool = False
+        self._last_poll_skipped_reason: str | None = None
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
         self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
         self._poll_done_event = asyncio.Event()
@@ -590,7 +592,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             )
                             self._pending_history_force = False
                             self._pending_history_import = True
-                            self._pending_history_overwrite = False
+                            self._pending_history_overwrite = True
                             self._pending_history_save_raw = self.raw_history_dump_enabled
                             self._pending_history_window_start = gap_start
                             self._pending_history_is_auto = True
@@ -769,8 +771,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 if not self._poll_done_event.is_set():
                     await self._poll_done_event.wait()
 
-                if self._last_completed_history_seq < target_seq:
-                    await self.async_refresh()
+                self._last_poll_skipped_reason = None
+                self._manual_sync_pending = True
+                try:
+                    if self._last_completed_history_seq < target_seq:
+                        await self.async_refresh()
+                finally:
+                    self._manual_sync_pending = False
 
                 t = self.last_valid_telemetry
                 c = self.last_cranking
@@ -795,6 +802,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     "skipped_existing_hours": self.last_skipped_existing_hours,
                     "overwrite_existing": req_overwrite,
                     "raw_dump_path": self.last_raw_dump_path,
+                    "skipped_reason": self._last_poll_skipped_reason,
                 }
 
         task = asyncio.create_task(_execute_manual_sync())
@@ -831,9 +839,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 away_seconds = max(0.0, (now - cursor).total_seconds())
                 self._pending_history_records = self._compute_needed_history_records(away_seconds)
                 self._pending_history_window_start = cursor
+                # Replace synthetic flat hold_last Recorder hours inside [cursor, current_hour)
+                self._pending_history_overwrite = True
             else:
                 self._pending_history_records = HISTORY_RETURN_MAX_RECORDS
                 self._pending_history_window_start = None
+                self._pending_history_overwrite = False
             self._pending_history_seq += 1
 
         _LOGGER.info(
@@ -977,12 +988,20 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
         self.scanner_online = self._check_scanner_online()
         if not self.scanner_online:
-            _LOGGER.debug(
-                "%s (%s): scanner %s offline — skipping GATT poll",
-                self.vehicle_name,
-                self.mac,
-                self.last_scanner_source or "all",
-            )
+            self._last_poll_skipped_reason = "proxy_offline"
+            if self._manual_sync_pending:
+                _LOGGER.warning(
+                    "%s: manual Sync Now skipped — BLE proxy/scanner %s is offline",
+                    self.log_label,
+                    self.last_scanner_source or "all",
+                )
+            else:
+                _LOGGER.debug(
+                    "%s (%s): scanner %s offline — skipping GATT poll",
+                    self.vehicle_name,
+                    self.mac,
+                    self.last_scanner_source or "all",
+                )
             return self.last_valid_telemetry
 
         info = bluetooth.async_last_service_info(self.hass, self.mac, connectable=True)
@@ -1002,14 +1021,24 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._mark_returned(now, trigger_refresh=False)
 
         if not self.is_in_box:
-            _LOGGER.debug("%s is away: skipping GATT poll", self.log_label)
+            self._last_poll_skipped_reason = "away"
+            if self._manual_sync_pending:
+                _LOGGER.warning(
+                    "%s: manual Sync Now skipped — device is away (no BLE advertisement received by any proxy)",
+                    self.log_label,
+                )
+            else:
+                _LOGGER.debug("%s is away: skipping GATT poll", self.log_label)
             return self.last_valid_telemetry
 
         if ble_device is None:
+            self._last_poll_skipped_reason = "not_reachable"
             self.consecutive_errors += 1
             if self.last_valid_telemetry is not None:
                 return self.last_valid_telemetry
             raise UpdateFailed(f"BLE device {self.mac} not reachable")
+
+        self._last_poll_skipped_reason = None
 
         self._poll_done_event.clear()
         try:
