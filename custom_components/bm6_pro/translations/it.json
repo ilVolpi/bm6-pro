@@ -49,7 +49,8 @@
           "away_timeout": "Timeout assenza per Fuori Box (secondi)",
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
           "offline_mode": "Comportamento quando Fuori Box",
-          "history_sync": "Scarica storico offline al rientro"
+          "history_sync": "Scarica storico offline al rientro",
+          "raw_history_dump": "Archivia dump flash grezzi (.json.gz fuori da /www/)"
         },
         "description": "Veicolo: **{name}** — MAC: `{mac}`. Per sostituire il MAC del BM6 mantenendo lo storico, usa l'azione Riconfigura dal menu dell'integrazione."
       }

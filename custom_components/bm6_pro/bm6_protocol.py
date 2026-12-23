@@ -209,6 +209,7 @@ class BM6Telemetry:
     cranking: CrankingData | None = None
     history: list[HistorySample] = field(default_factory=list)
     history_stats: HistoryTransferStats | None = None
+    raw_history_hex: str | None = None
 
 
 def _encrypt_block(plain: bytes) -> bytes:
@@ -508,6 +509,7 @@ async def async_poll_bm6(
     history_records: int = 0,
     timeout: float = 10.0,
     device_label: str | None = None,
+    keep_raw_history: bool = False,
 ) -> BM6Telemetry:
     """Execute a complete GATT polling session with a BM6 sensor."""
     label = device_label or ble_device.address
@@ -719,6 +721,7 @@ async def async_poll_bm6(
         # 4. Offline flash history (probe 10 -> target count, with inter-packet watchdog & integrity check)
         history_samples: list[HistorySample] = []
         history_stats: HistoryTransferStats | None = None
+        raw_history_hex: str | None = None
         crank_ts_from_history: datetime | None = None
         if history_records > 0:
             await asyncio.sleep(0.08)
@@ -757,8 +760,9 @@ async def async_poll_bm6(
             expected_declared = effective_count * 4 + 9
 
             if raw_parts:
+                full_hist_hex = "".join(raw_parts)
                 history_samples, crank_ts_from_history, pmeta = _parse_history_hex(
-                    "".join(raw_parts), reference_time
+                    full_hist_hex, reference_time
                 )
                 payload_bytes = int(pmeta["payload_bytes"] or 0)
                 trailer_bytes = pmeta["trailer_declared_bytes"]
@@ -781,6 +785,14 @@ async def async_poll_bm6(
                     and (ack_cnt is None or ack_cnt <= 0 or trailer_records <= ack_cnt)
                     and 0 <= (payload_bytes - trailer_payload) < 160
                 )
+                if keep_raw_history:
+                    end_pos = full_hist_hex.find("fffefe")
+                    payload_only = full_hist_hex[:end_pos] if end_pos != -1 else full_hist_hex
+                    if trailer_records is not None and trailer_payload <= payload_bytes:
+                        raw_history_hex = payload_only[: trailer_payload * 2]
+                    else:
+                        raw_history_hex = payload_only[: (len(payload_only) // 8) * 8]
+
                 history_stats = HistoryTransferStats(
                     requested=final_requested,
                     ack_count=ack_cnt,
@@ -921,6 +933,7 @@ async def async_poll_bm6(
             cranking=cranking_data,
             history=history_samples,
             history_stats=history_stats,
+            raw_history_hex=raw_history_hex,
         )
     finally:
         try:

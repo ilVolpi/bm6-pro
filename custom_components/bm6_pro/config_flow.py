@@ -32,6 +32,7 @@ from .const import (
     CONF_MAX_CONCURRENT_BLE,
     CONF_NAME,
     CONF_OFFLINE_MODE,
+    CONF_RAW_HISTORY_DUMP,
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
     DEFAULT_AWAY_TIMEOUT,
@@ -41,6 +42,7 @@ from .const import (
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
     DEFAULT_OFFLINE_MODE,
+    DEFAULT_RAW_HISTORY_DUMP,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SOC_MODE,
     DOMAIN,
@@ -382,6 +384,7 @@ class BM6ProOptionsFlow(OptionsFlow):
         cur_conc = opts.get(CONF_MAX_CONCURRENT_BLE, data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE))
         cur_mode = opts.get(CONF_OFFLINE_MODE, data.get(CONF_OFFLINE_MODE, DEFAULT_OFFLINE_MODE))
         cur_hist = opts.get(CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC))
+        cur_raw = opts.get(CONF_RAW_HISTORY_DUMP, data.get(CONF_RAW_HISTORY_DUMP, DEFAULT_RAW_HISTORY_DUMP))
 
         return self.async_show_form(
             step_id="init",
@@ -416,6 +419,7 @@ class BM6ProOptionsFlow(OptionsFlow):
                         OFFLINE_MODE_OPTIONS
                     ),
                     vol.Required(CONF_HISTORY_SYNC, default=cur_hist): bool,
+                    vol.Required(CONF_RAW_HISTORY_DUMP, default=cur_raw): bool,
                 }
             ),
         )

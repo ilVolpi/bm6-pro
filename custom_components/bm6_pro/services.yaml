@@ -83,3 +83,9 @@ sync_now:
       default: false
       selector:
         boolean:
+    save_raw_dump:
+      name: Save Raw Flash Dump (.json.gz)
+      description: Archive the verified raw decrypted d15505 hex payload to /config/bm6_pro_dumps/<mac>/ for external offline analysis with tools/bm6_analyzer.py (if omitted, uses the vehicle's option setting).
+      required: false
+      selector:
+        boolean:

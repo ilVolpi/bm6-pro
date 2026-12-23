@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta
+import gzip
 import json
 import logging
 import math
@@ -66,6 +67,7 @@ from .const import (
     CONF_MAX_CONCURRENT_BLE,
     CONF_NAME,
     CONF_OFFLINE_MODE,
+    CONF_RAW_HISTORY_DUMP,
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
     CRANKING_ARCHIVE_MAX,
@@ -76,6 +78,7 @@ from .const import (
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
     DEFAULT_OFFLINE_MODE,
+    DEFAULT_RAW_HISTORY_DUMP,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SOC_MODE,
     DOMAIN,
@@ -89,6 +92,9 @@ from .const import (
     HISTORY_STEP_SECONDS,
     OCV_TEMP_COEFF_V_PER_C,
     PRESENCE_PERSIST_INTERVAL_S,
+    RAW_DUMP_DIR,
+    RAW_DUMP_PERIODIC_INTERVAL_S,
+    RAW_DUMP_SCHEMA_VERSION,
     SHARED_BLE_SEMAPHORE_KEY,
     SOC_MODE_VOLTAGE,
     STORAGE_VERSION,
@@ -105,6 +111,15 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         json.dumps(payload, separators=(",", ":")),
         encoding="utf-8",
     )
+    tmp_path.replace(path)
+
+
+def _write_gzip_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Write a gzip-compressed JSON raw dump atomically (runs in executor)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".tmp")
+    with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as fh:
+        json.dump(payload, fh, separators=(",", ":"))
     tmp_path.replace(path)
 
 
@@ -153,6 +168,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.history_sync_enabled: bool = opts.get(
             CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC)
         )
+        self.raw_history_dump_enabled: bool = bool(
+            opts.get(
+                CONF_RAW_HISTORY_DUMP,
+                data.get(CONF_RAW_HISTORY_DUMP, DEFAULT_RAW_HISTORY_DUMP),
+            )
+        )
         self.max_concurrent_ble: int = int(
             opts.get(
                 CONF_MAX_CONCURRENT_BLE,
@@ -178,6 +199,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.cranking_archive: list[dict[str, Any]] = []
         self.last_poll_success: datetime | None = None
         self.last_history_sync: datetime | None = None
+        self.last_raw_dump: datetime | None = None
+        self.last_raw_dump_path: str | None = None
         self.last_history_count: int = 0
         self.last_history_stats: HistoryTransferStats | None = None
         self.last_imported_hours: int = 0
@@ -188,6 +211,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._pending_history_force: bool = False
         self._pending_history_import: bool = True
         self._pending_history_overwrite: bool = False
+        self._pending_history_save_raw: bool = False
         self._pending_history_window_start: datetime | None = None
         self._pending_history_is_auto: bool = False
         self._pending_history_seq: int = 0
@@ -196,7 +220,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._pending_cranking_check: bool = True
         self._manual_sync_lock = asyncio.Lock()
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
-        self._active_manual_sync_spec: tuple[int, bool, bool] | None = None
+        self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
         self._poll_done_event = asyncio.Event()
         self._poll_done_event.set()
         self._last_persisted_monotonic: float | None = None
@@ -289,6 +313,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 "last_history_sync": (
                     self.last_history_sync.isoformat() if self.last_history_sync else None
                 ),
+                "last_raw_dump": (
+                    self.last_raw_dump.isoformat() if self.last_raw_dump else None
+                ),
             },
             "last_cranking": self.last_cranking.to_storage_dict() if self.last_cranking else None,
             "cranking_archive": self.cranking_archive,
@@ -318,6 +345,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self.last_seen = self._stored_last_seen
             if self.last_history_sync is None:
                 self.last_history_sync = _parse_iso_dt(raw_presence.get("last_history_sync"))
+            if self.last_raw_dump is None:
+                self.last_raw_dump = _parse_iso_dt(raw_presence.get("last_raw_dump"))
 
         raw_archive = stored.get("cranking_archive")
         if isinstance(raw_archive, list):
@@ -431,6 +460,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             self._pending_history_force = False
                             self._pending_history_import = True
                             self._pending_history_overwrite = False
+                            self._pending_history_save_raw = self.raw_history_dump_enabled
                             self._pending_history_window_start = gap_start
                             self._pending_history_is_auto = True
                             self._history_retry_count = 0
@@ -455,12 +485,71 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         stagger = 1.5 + (int(self.mac.replace(":", ""), 16) % 5) * 0.8
         self._unsub_initial_bg = async_call_later(self.hass, stagger, _kickoff)
 
+    async def _async_save_raw_history_dump(
+        self,
+        telemetry: BM6Telemetry,
+        captured_at: datetime,
+    ) -> str | None:
+        """Save an immutable gzipped raw d15505 dump outside /www/ for offline analysis."""
+        if not telemetry.raw_history_hex or telemetry.history_stats is None:
+            return None
+
+        stats = telemetry.history_stats
+        ts_slug = dt_util.as_utc(captured_at).strftime("%Y%m%dT%H%M%SZ")
+        rec_tag = stats.trailer_records or stats.parsed_samples or stats.requested
+        dump_path = Path(
+            self.hass.config.path(
+                RAW_DUMP_DIR,
+                self._mac_slug,
+                f"{ts_slug}_{rec_tag}r.json.gz",
+            )
+        )
+
+        integration_version = str(
+            self.hass.data.get(DOMAIN, {}).get("_version", "unknown")
+        )
+        payload = {
+            "schema_version": RAW_DUMP_SCHEMA_VERSION,
+            "integration_version": integration_version,
+            "captured_at_utc": dt_util.as_utc(captured_at).isoformat(),
+            "mac": self.mac,
+            "vehicle_name": self.vehicle_name,
+            "battery_type": self.battery_type,
+            "soc_mode": self.soc_mode,
+            "in_box": self.is_in_box,
+            "rssi": self.rssi,
+            "device_flag": telemetry.device_flag,
+            "live": {
+                "voltage": telemetry.voltage,
+                "soc": telemetry.soc,
+                "temperature": telemetry.temperature,
+                "charging_flag": telemetry.charging_flag,
+            },
+            "history_stats": stats.to_dict(),
+            "raw_payload_hex": telemetry.raw_history_hex,
+        }
+        try:
+            await self.hass.async_add_executor_job(_write_gzip_json_atomic, dump_path, payload)
+            self.last_raw_dump = captured_at
+            self.last_raw_dump_path = str(dump_path)
+            _LOGGER.info(
+                "%s: saved raw flash dump to %s (%d records)",
+                self.log_label,
+                dump_path.name,
+                rec_tag,
+            )
+            return str(dump_path)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("%s: failed saving raw flash dump: %s", self.log_label, err)
+            return None
+
     async def async_manual_sync(
         self,
         history_records: int | None = None,
         import_to_recorder: bool = True,
         full_history: bool = False,
         overwrite_existing: bool = False,
+        save_raw_dump: bool | None = None,
     ) -> dict[str, Any]:
         """Force an immediate poll via the shared BLE semaphore and return diagnostic results.
 
@@ -486,6 +575,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             req_force = False
             req_import = False
         req_overwrite = bool(overwrite_existing) and req_import
+        req_save_raw = (
+            bool(save_raw_dump)
+            if save_raw_dump is not None
+            else self.raw_history_dump_enabled
+        ) and (req_records > 0)
 
         # Coalesce duplicate clicks if an equal-or-stronger manual sync is already in flight
         if (
@@ -493,11 +587,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             and not self._active_manual_sync_task.done()
             and self._active_manual_sync_spec is not None
         ):
-            act_rec, act_imp, act_ovw = self._active_manual_sync_spec
+            act_rec, act_imp, act_ovw, act_raw = self._active_manual_sync_spec
             if (
                 act_rec >= req_records
                 and (act_imp or not req_import)
                 and (act_ovw or not req_overwrite)
+                and (act_raw or not req_save_raw)
             ):
                 _LOGGER.debug(
                     "%s: coalescing duplicate manual Sync Now (active history=%d >= requested=%d)",
@@ -517,21 +612,24 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self.last_history_stats = None
                 self.last_imported_hours = 0
                 self.last_skipped_existing_hours = 0
+                self.last_raw_dump_path = None
 
                 self._pending_history_records = req_records
                 self._pending_history_force = req_force
                 self._pending_history_import = req_import
                 self._pending_history_overwrite = req_overwrite
+                self._pending_history_save_raw = req_save_raw
 
                 self._pending_history_seq += 1
                 target_seq = self._pending_history_seq
 
                 _LOGGER.info(
-                    "%s: manual Sync Now requested (history=%d, import=%s, overwrite=%s)",
+                    "%s: manual Sync Now requested (history=%d, import=%s, overwrite=%s, save_raw=%s)",
                     self.log_label,
                     req_records,
                     req_import,
                     req_overwrite,
+                    req_save_raw,
                 )
 
                 # If a poll is already in flight, wait for it to finish:
@@ -565,11 +663,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     "imported_hours": self.last_imported_hours,
                     "skipped_existing_hours": self.last_skipped_existing_hours,
                     "overwrite_existing": req_overwrite,
+                    "raw_dump_path": self.last_raw_dump_path,
                 }
 
         task = asyncio.create_task(_execute_manual_sync())
         self._active_manual_sync_task = task
-        self._active_manual_sync_spec = (req_records, req_import, req_overwrite)
+        self._active_manual_sync_spec = (req_records, req_import, req_overwrite, req_save_raw)
         try:
             return await asyncio.shield(task)
         finally:
@@ -585,6 +684,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._pending_history_force = False
         self._pending_history_import = True
         self._pending_history_overwrite = False
+        self._pending_history_save_raw = self.raw_history_dump_enabled
         self._pending_history_is_auto = True
         self._history_retry_count = 0
 
@@ -787,8 +887,35 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 )
                 should_import_history = self._pending_history_import
                 should_overwrite_history = self._pending_history_overwrite
+                should_save_raw = self._pending_history_save_raw or (
+                    self.raw_history_dump_enabled and records_to_fetch > 0
+                )
                 history_window_start = self._pending_history_window_start
                 is_auto_backfill = self._pending_history_is_auto
+
+                # Periodic archival snapshot for long-parked vehicles when raw archive is enabled
+                if (
+                    records_to_fetch == 0
+                    and self.raw_history_dump_enabled
+                    and self._first_poll_done
+                ):
+                    now_chk = dt_util.utcnow()
+                    if self.last_raw_dump is None:
+                        records_to_fetch = HISTORY_RETURN_MAX_RECORDS
+                        should_import_history = False
+                        should_overwrite_history = False
+                        should_save_raw = True
+                    else:
+                        age_s = (now_chk - self.last_raw_dump).total_seconds()
+                        if age_s >= RAW_DUMP_PERIODIC_INTERVAL_S:
+                            # Overlap by +120 records (~4h) for exact hex stitching
+                            records_to_fetch = min(
+                                HISTORY_RETURN_MAX_RECORDS,
+                                math.ceil(age_s / HISTORY_STEP_SECONDS) + 120,
+                            )
+                            should_import_history = False
+                            should_overwrite_history = False
+                            should_save_raw = True
 
                 extended_crank = (
                     (not self._first_poll_done)
@@ -816,6 +943,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         cranking_post_ack_timeout=post_ack_wait,
                         history_records=records_to_fetch,
                         device_label=self.log_label,
+                        keep_raw_history=should_save_raw,
                     )
                 except Exception as err:  # noqa: BLE001
                     self.consecutive_errors += 1
@@ -889,6 +1017,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         self._pending_history_force = False
                         self._pending_history_import = True
                         self._pending_history_overwrite = False
+                        self._pending_history_save_raw = False
                         self._pending_history_window_start = None
                         self._pending_history_is_auto = False
                         self._history_retry_count = 0
@@ -898,6 +1027,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     self._pending_history_force = False
                     self._pending_history_import = True
                     self._pending_history_overwrite = False
+                    self._pending_history_save_raw = False
                     self._pending_history_window_start = None
                     self._pending_history_is_auto = False
                     self._history_retry_count = 0
@@ -905,6 +1035,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 if telemetry.history:
                     self.last_history_sync = self.last_poll_success
                     self.last_history_count = len(telemetry.history)
+                    if should_save_raw and telemetry.raw_history_hex:
+                        await self._async_save_raw_history_dump(
+                            telemetry, self.last_poll_success
+                        )
+                        await self.async_persist_state()
                     if should_import_history:
                         try:
                             imported, skipped = await self._async_import_history_to_recorder(
@@ -938,6 +1073,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         should_overwrite_history,
                         stats.elapsed_ms if stats else 0,
                     )
+
+            # Free large decrypted hex payload from RAM once archival save is complete
+            telemetry.raw_history_hex = None
 
             if seq_started > self._last_completed_history_seq:
                 self._last_completed_history_seq = seq_started

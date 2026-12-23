@@ -49,7 +49,8 @@
           "away_timeout": "Absence Timeout for Away State (seconds)",
           "max_concurrent_ble": "Max Concurrent BLE Connections (1-3)",
           "offline_mode": "Behavior While Away",
-          "history_sync": "Sync Offline Flash History on Return"
+          "history_sync": "Sync Offline Flash History on Return",
+          "raw_history_dump": "Archive Raw Flash Dumps (.json.gz outside /www/)"
         },
         "description": "Vehicle: **{name}** — MAC: `{mac}`. To replace the BM6 hardware MAC address while preserving history, use the Reconfigure action from the integration menu."
       }

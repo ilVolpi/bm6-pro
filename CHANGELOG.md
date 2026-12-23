@@ -2,6 +2,16 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.5.1] - 2026-12-23
+### Added
+- **Opt-In Raw Flash History Archive (`coordinator.py`, `bm6_protocol.py`, `config_flow.py`, `services.yaml`):** Added optional per-vehicle setting (`raw_history_dump`, default `false`) and per-call `save_raw_dump` flag on `bm6_pro.sync_now` to archive verified decrypted `d15505` hex payloads as immutable `.json.gz` snapshots under `/config/bm6_pro_dumps/<mac>/` (kept outside `/www/` for privacy). When enabled, also triggers a 14-day periodic incremental snapshot for long-parked vehicles so continuous archives exceed the ~70-day NOR flash ring buffer.
+- **Standalone Offline Analyzer & Community Exporter (`tools/bm6_analyzer.py`):** Pure Python stdlib CLI supporting:
+  - `stitch`: hex-block aligned multi-dump stitching and deduplication (removing `±120 s` jitter) with CSV export.
+  - `episodes`: charging episode extraction with voltage variance/step, `ΔT`, flags, zeros, and markers to test alternator vs smart-maintainer classification hypotheses.
+  - `export`: always-on pseudonymization stripping `vehicle_name` and raw MACs via HMAC-SHA256 with a local persistent 128-bit secret salt (`~/.bm6_pro_salt`, never exported) to prevent offline OUI brute-force reversal, plus strictly validated optional GitHub handle (`--contributor @username`; emails rejected; omit for anonymous donations) and ground-truth vehicle/charger metadata.
+### Changed
+- **Manifest Category (`manifest.json`):** Set primary Marketplace category to `"vehicles_transport"` alongside `"energy.meters_monitoring"` (`"connectivity": ["bluetooth"]`).
+
 ## [0.5.0] - 2026-12-23
 ### Added
 - **Gap-Safe Recorder Backfill (`overwrite_existing: false` default):** `_async_import_history_to_recorder()` now queries Home Assistant Recorder Long-Term Statistics (`statistics_during_period`) before importing and skips hours that already have live data, filling only genuine gaps (`skipped_existing_hours` reported in service response). Pass `overwrite_existing: true` on `bm6_pro.sync_now` to intentionally rewrite existing hourly statistics (e.g., after a parsing fix or development migration).

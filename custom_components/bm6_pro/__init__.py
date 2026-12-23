@@ -48,6 +48,7 @@ SERVICE_SCHEMA_SYNC_NOW = vol.Schema(
         ),
         vol.Optional("import_to_recorder", default=False): bool,
         vol.Optional("overwrite_existing", default=False): bool,
+        vol.Optional("save_raw_dump"): bool,
     }
 )
 
@@ -135,6 +136,7 @@ def _register_services(hass: HomeAssistant) -> None:
             )
             import_to_recorder = bool(call.data.get("import_to_recorder", False))
             overwrite_existing = bool(call.data.get("overwrite_existing", False))
+            save_raw_dump = call.data.get("save_raw_dump")
 
             results: dict[str, Any] = {}
             for item in targets:
@@ -143,6 +145,7 @@ def _register_services(hass: HomeAssistant) -> None:
                     import_to_recorder=import_to_recorder,
                     full_history=full_history,
                     overwrite_existing=overwrite_existing,
+                    save_raw_dump=save_raw_dump,
                 )
             return {"results": results}
 
@@ -168,6 +171,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 version = str(integration.version)
         except Exception:  # noqa: BLE001
             pass
+        domain_data["_version"] = version
         _LOGGER.info("BM6 Pro Battery Monitor v%s loaded", version)
 
     coordinator = BM6ProCoordinator(hass, entry)

@@ -53,6 +53,7 @@ data:
   full_history: true             # Requests 65535 records (firmware auto-clamps to actual flash)
   import_to_recorder: true       # Imports verified full completed hours into HA Long-Term Statistics
   overwrite_existing: false      # Default false fills only missing hours; set true to force rewrite
+  save_raw_dump: false           # Optional: archive raw decrypted hex dump to /config/bm6_pro_dumps/
 ```
 
 ### `bm6_pro.get_cranking_history`
@@ -92,6 +93,26 @@ Fired whenever a new (non-duplicate) cranking event is captured, carrying voltag
 3. Select the vehicle's MAC address, set a friendly name, choose the battery chemistry profile, and adjust polling interval (`300 s` default recommended for ESP32 proxies) and concurrency (`1` recommended).
 4. *(Important)* Disable or remove any other BM6 integration targeting the same MAC address so only one integration claims GATT connections.
 5. **Replacing a BM6 Sensor:** Use **Settings → Devices & Services → BM6 Pro → `⋮` → Reconfigure** on the vehicle entry to assign a new MAC address while preserving all entity IDs, Recorder Long-Term Statistics, and archived cranking curves.
+
+---
+
+## Offline Raw Dump Analysis & Community Dataset (`tools/bm6_analyzer.py`)
+
+If you enable **Archive Raw Flash Dumps** in vehicle Options (or pass `save_raw_dump: true` to `bm6_pro.sync_now`), verified raw `d15505` dumps are stored as compact `.json.gz` files under `/config/bm6_pro_dumps/<mac>/` (outside `/www/`).
+
+Use the standalone zero-dependency script `tools/bm6_analyzer.py` outside Home Assistant to:
+- **Stitch multi-month timelines (>70 days):** `python3 tools/bm6_analyzer.py stitch ./bm6_pro_dumps/<mac>/ --csv timeline.csv`
+- **Extract charging episodes (alternator vs maintainer research):** `python3 tools/bm6_analyzer.py episodes ./bm6_pro_dumps/<mac>/ --csv episodes.csv`
+- **Export a shareable bundle (always pseudonymized):**
+  ```bash
+  # Vehicle name and raw MAC are always stripped; vehicle_id is derived via HMAC-SHA256
+  # using a persistent local secret salt (~/.bm6_pro_salt, never exported).
+  # Omit --contributor for an anonymous data donation (only valid GitHub handles are accepted).
+  python3 tools/bm6_analyzer.py export ./bm6_pro_dumps/<mac>/ -o share_bundle.json.gz \
+    --contributor @your_github_handle \
+    --vehicle-type motorcycle --charger "OptiMate 4" --alternator standard
+  ```
+  > **Privacy note:** While `vehicle_name` and raw BLE MAC addresses are always removed/pseudonymized (preventing offline OUI brute-force reversal), raw dumps retain **absolute UTC timestamps** and **`in_box` presence flags**, which reflect garage departure/return schedules.
 
 ---
 
