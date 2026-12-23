@@ -1,0 +1,63 @@
+# Changelog
+
+All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
+
+## [0.4.9] - 2026-12-23
+### Fixed
+- **Manual Sync race condition (`coordinator.py`):** Serialized `async_manual_sync()` with a per-vehicle lock, a generation sequence token, and semaphore-interior parameter snapshotting. Manual `bm6_pro.sync_now` calls can no longer be swallowed or cleared by an in-flight startup/periodic poll and bypass the 10-second Home Assistant coordinator debouncer via `async_refresh()`.
+- **False multi-hour startup backfills (`coordinator.py`, `const.py`):** Registered an `EVENT_HOMEASSISTANT_STOP` listener to persist `last_seen` before HA restarts (since HA core restarts do not call `async_unload_entry`) plus a 30-minute throttled periodic checkpoint to limit worst-case gap after hard power loss.
+### Packaging & Docs
+- Included complete repository layout in release archives (`config_flow.py`, local `brand/` icons for HA 2026.3+, `.github/workflows/validate.yml`, `.gitignore`, `LICENSE`, `hacs.json`).
+- Raised minimum `homeassistant` version in `hacs.json` from `2024.6.0` to `2025.11.0` to match the `StatisticMeanType` / `unit_class` Recorder API used in `coordinator.py`.
+- Updated `README.md`, added `CHANGELOG.md`, and published reverse-engineering reference in `docs/PROTOCOL.md`.
+
+## [0.4.8] - 2026-12-23
+### Fixed
+- **Full-flash integrity validation (`bm6_protocol.py`):** Validated `d15505` transfer integrity directly against the BM6 firmware's own `fffefe` byte count (`0 <= payload_bytes - (trailer - 9) < 160`) instead of `ack_count * 4 + 9`. Fixes false `integrity_ok = False` rejections when a saturated NOR ring buffer stops at an intact sector boundary below `ack_count` while still detecting any single dropped or duplicated 160-byte BLE chunk.
+- **Padding exclusion (`bm6_protocol.py`):** Trimmed parsing at `trailer_declared_bytes - 9` so trailing 160-byte BLE chunk padding is no longer counted in `zero_words`, and exposed `trailer_records` in `HistoryTransferStats`.
+### Changed
+- Raised `HISTORY_RETURN_MAX_RECORDS` from `30000` to `65535` (~91 days protocol ceiling) after field verification of automatic firmware clamping on both partial and saturated flash.
+
+## [0.4.7] - 2026-12-22
+### Added
+- Full `uint16` flash history support (`65535` records, `120 s` global timeout) and `full_history: true` flag on `bm6_pro.sync_now`.
+- Automatic circular ring-buffer wrap-around detection (`wrap_detected_at_record`) with overlap verification and erased-flash (`0xFFFFFFFF`) boundary detection (`first_ff_record`, `ff_words`).
+- Integrity-gated Recorder import (`integrity_ok == True` required) with up to 2 automatic retries on corrupted `Away → Home` transfers.
+- Persisted `last_history_sync` cursor in `.storage/`.
+### Changed
+- Separated history caps: fast UI `Sync Now` button (`80` records) vs automatic `Away → Home` incremental backfill (`30000` verified ceiling) vs on-demand full flash (`65535`).
+
+## [0.4.6] - 2026-12-22
+### Fixed
+- **Recorder DB write amplification (`sensor.py`, `coordinator.py`):** Removed `history_samples` (~6.4 KB JSON) and `last_poll_success` from `BM6StateSensor` attributes, eliminating ~7.3 MB/day of redundant Recorder attribute writes and removing the 16 KB attribute cap blocker for multi-day dumps.
+- **Partial-hour Recorder overwrites (`coordinator.py`):** Excluded ongoing current hours and truncated oldest boundary hours (`oldest_ts.minute > 4`), required `>= 20/30` samples per hour, and scoped automatic imports to the actual `Away` / downtime window.
+- **Startup backfill hygiene:** Persisted `last_departed`, `last_returned`, and `last_seen` in `.storage/` and skipped `d15505` on routine HA restarts without real gaps (`< 10 min`).
+### Added
+- Inter-packet inactivity watchdog (`3.5 s` per chunk) and `fffefe` byte-length verification (`HistoryTransferStats`) for `d15505`.
+- Diagnostic `bm6_pro.sync_now` service with configurable `history_records` and `import_to_recorder` (default `false`).
+
+## [0.4.5] - 2026-12-22
+### Fixed
+- **Home Assistant 2026.11+ Recorder compatibility (`coordinator.py`):** Replaced removed `has_mean=True` in `StatisticMetaData` with `mean_type=StatisticMeanType.ARITHMETIC` and explicit `unit_class` (`ElectricPotentialConverter`, `TemperatureConverter`, `None` for `%`), and guarded Recorder imports so statistics errors never abort live BLE updates.
+- **OptiMate false cranking timestamps (`bm6_protocol.py`):** Prioritized empirically calibrated `header_p3 * 120 s` (`p3_2min`) over history fallback and stopped treating `flag == 2` charging-onset pulses from smart maintainers as cranking timestamps.
+
+## [0.4.4] - 2026-12-22
+### Added
+- Dedicated `Last Cranking` (`cranking_timestamp`, `SensorDeviceClass.TIMESTAMP`) sensor displaying live relative age and exact timestamp.
+- Expanded rolling cranking archive (`CRANKING_ARCHIVE_MAX`) and `bm6_pro.get_cranking_history` limit from `365` to `1,460` curves (~2 years at 2 starts/day).
+### Fixed
+- **Unlocked `d15505` flash history on ESPHome BLE Proxy (`bm6_protocol.py`):** Added Android-matched inter-command pacing (`250 ms` after `d15501`, `80 ms` after `d15502`), resolving silent `d15505` drops (`ack=False`) across all BM6 units.
+
+## [0.4.3] - 2026-12-21
+### Added
+- Dedicated native entities: `Cranking Duration (ms)`, `Cranking Status (enum)`, `Battery Advisory (enum)`, `Charge Recommended (binary_sensor)`, and diagnostic `Sync Now (button)`.
+- Lightweight `d15503` check (`0.4 s` post-ACK wait) on every regular poll to catch engine starts inside the garage without requiring an `Away → Home` transition.
+- Persistent cranking archive in `.storage/`, `bm6_pro_cranking_recorded` event, `bm6_pro.get_cranking_history` service, and atomic JSON export to `/config/www/bm6_pro/`.
+- Proxy-offline guard: freezes presence and state entities to `unavailable` when the serving BLE scanner/proxy disconnects.
+- Shared BLE semaphore (`box_ble_shared_semaphore`) defaulting to 1 serialized connection slot (`DEFAULT_SCAN_INTERVAL = 300 s`, `DEFAULT_MAX_CONCURRENT_BLE = 1`).
+### Fixed
+- Corrected lead-acid resting OCV thermal coefficient to `+0.0012 V/°C` (`+1.2 mV/°C`) and fixed `d15503` parsing (`d15503ff` is command ACK, not empty buffer; `fffefe` boundary check across chunks; `header_p3` calibrated to `120 s/tick`).
+
+## [0.4.0] - 2026-12-02
+### Added
+- Initial public release with UI Config/Options Flow, BLE auto-discovery, AES-128-ECB BM6 codec, adaptive BLE concurrency, presence detection (`In Box`), chemistry profiles, sulfation risk sensor, and basic cranking/history support.

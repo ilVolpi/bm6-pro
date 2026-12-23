@@ -1,0 +1,64 @@
+get_cranking_history:
+  name: Get Cranking History
+  description: Retrieve archived 100 Hz cranking curves stored outside the Home Assistant Recorder.
+  fields:
+    mac:
+      name: MAC Address
+      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:CB:04). If omitted, returns all configured vehicles.
+      required: false
+      example: "3C:AB:72:EA:CB:04"
+      selector:
+        text:
+    limit:
+      name: Limit
+      description: Maximum number of most recent cranking events to return per vehicle (1-1460).
+      required: false
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 1460
+          mode: box
+    include_samples:
+      name: Include Waveform Samples
+      description: Include the full 100 Hz voltage sample arrays in the response.
+      required: false
+      default: true
+      selector:
+        boolean:
+
+sync_now:
+  name: Sync Now (Diagnostic / Full History)
+  description: Force a serialized BLE poll with a configurable d15505 flash history dump (up to full uint16 ceiling = 65535 records / ~91 days) and return integrity + wrap-around diagnostics.
+  fields:
+    mac:
+      name: MAC Address
+      description: Optional BM6 MAC address (e.g. 3C:AB:72:EA:CB:04). Recommended to target a single vehicle for large dumps.
+      required: false
+      example: "3C:AB:72:EA:CB:04"
+      selector:
+        text:
+    full_history:
+      name: Download Full Flash History (65535)
+      description: Override history_records and request the maximum uint16 count (65535 records = ~91 days) with automatic wrap-around and 0xFF truncation.
+      required: false
+      default: false
+      selector:
+        boolean:
+    history_records:
+      name: History Records (120 s each)
+      description: Number of flash records to request when full_history is false (80 = 2h40m, 720 = 1d, 21600 = 30d, 32767 = 45.5d, 65535 = 91d).
+      required: false
+      default: 80
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+    import_to_recorder:
+      name: Import to Recorder Statistics
+      description: Import verified full completed hours into Home Assistant Long-Term Statistics (only executes when integrity_ok is true; default false for safe benchmarking).
+      required: false
+      default: false
+      selector:
+        boolean:
