@@ -1,4 +1,4 @@
-"""Binary sensors for range presence and sulfation risk in BM6 Pro."""
+"""Binary sensor for BLE vehicle presence in BM6 Pro."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -24,16 +23,15 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: BM6ProCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities(
-        [
-            BM6InBoxBinarySensor(coordinator),
-            BM6SulfationBinarySensor(coordinator),
-        ]
-    )
+    async_add_entities([BM6InBoxBinarySensor(coordinator)])
 
 
 class BM6InBoxBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySensorEntity):
-    """Indicates whether the vehicle is within BLE range."""
+    """Indicates whether the vehicle is within BLE range.
+
+    Preserves the `{mac}_in_box` unique_id for backward compatibility while displaying as
+    Presence (Presenza). Becomes unavailable when the BLE proxy/scanner is offline.
+    """
 
     _attr_has_entity_name = True
     _attr_translation_key = "in_box"
@@ -42,12 +40,11 @@ class BM6InBoxBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySensorEnt
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.mac}_in_box"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.scanner_online
 
     @property
     def is_on(self) -> bool:
@@ -60,34 +57,6 @@ class BM6InBoxBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySensorEnt
             "last_departed": self.coordinator.last_departed.isoformat() if self.coordinator.last_departed else None,
             "last_returned": self.coordinator.last_returned.isoformat() if self.coordinator.last_returned else None,
             "rssi": self.coordinator.rssi,
-        }
-
-
-class BM6SulfationBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySensorEntity):
-    """Indicates sulfation/undervoltage risk based on 25 °C normalized voltage."""
-
-    _attr_has_entity_name = True
-    _attr_translation_key = "sulfation_risk"
-    _attr_device_class = BinarySensorDeviceClass.PROBLEM
-
-    def __init__(self, coordinator: BM6ProCoordinator) -> None:
-        super().__init__(coordinator)
-        self._attr_unique_id = f"{coordinator.mac}_sulfation_risk"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
-
-    @property
-    def is_on(self) -> bool:
-        return self.coordinator.is_sulfation_risk()
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return {
-            "battery_type": self.coordinator.battery_type,
-            "compensated_voltage_25c": self.coordinator.get_compensated_voltage(),
-            "threshold_voltage_25c": self.coordinator.get_sulfation_threshold(),
+            "scanner_online": self.coordinator.scanner_online,
+            "scanner_source": self.coordinator.last_scanner_source,
         }

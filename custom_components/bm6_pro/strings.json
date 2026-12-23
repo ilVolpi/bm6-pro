@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Add BM6 Pro Battery Monitor",
-        "description": "Configure a BM6 BLE battery sensor with adaptive BLE concurrency, range presence, cranking capture, offline history backfill, and sulfation protection.",
+        "description": "Configure a BM6 BLE battery sensor with serialized BLE concurrency, range presence, cranking capture, offline history backfill, and battery health advisory.",
         "data": {
           "mac": "BM6 Device (MAC Address)",
           "name": "Vehicle Name",
@@ -17,10 +17,23 @@
           "offline_mode": "Behavior While Away",
           "history_sync": "Sync Offline Flash History on Return"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure BM6 Pro Sensor",
+        "description": "Replace the BM6 hardware MAC address or rename **{name}** (current MAC: `{mac}`). All existing entities, Recorder history, Long-Term Statistics, and cranking archive will be preserved.",
+        "data": {
+          "mac": "BM6 Device (MAC Address)",
+          "name": "Vehicle Name"
+        }
       }
     },
     "abort": {
-      "already_configured": "This BM6 sensor is already configured."
+      "already_configured": "This BM6 sensor is already configured.",
+      "reconfigure_successful": "BM6 Pro sensor reconfigured and migrated successfully."
+    },
+    "error": {
+      "invalid_mac": "Invalid Bluetooth MAC address format (expected AA:BB:CC:DD:EE:FF).",
+      "already_configured": "This BM6 MAC address is already assigned to another vehicle."
     }
   },
   "options": {
@@ -36,18 +49,22 @@
           "away_timeout": "Absence Timeout for Away State (seconds)",
           "max_concurrent_ble": "Max Concurrent BLE Connections (1-3)",
           "offline_mode": "Behavior While Away",
-          "history_sync": "Sync Offline Flash History on Return"
-        }
+          "history_sync": "Sync Offline Flash History on Return",
+          "raw_history_dump": "Archive Raw Flash Dumps (.json.gz outside /www/)"
+        },
+        "description": "Vehicle: **{name}** — MAC: `{mac}`. To replace the BM6 hardware MAC address while preserving history, use the Reconfigure action from the integration menu."
       }
     }
   },
   "entity": {
     "binary_sensor": {
       "in_box": {
-        "name": "In Box"
-      },
-      "sulfation_risk": {
-        "name": "Sulfation Risk"
+        "name": "Presence"
+      }
+    },
+    "button": {
+      "sync_now": {
+        "name": "Sync Now"
       }
     },
     "sensor": {
@@ -74,8 +91,33 @@
           "unknown": "Unknown"
         }
       },
+      "battery_advisory": {
+        "name": "Battery Advisory",
+        "state": {
+          "ok": "OK",
+          "charge_recommended": "Charge Recommended",
+          "charge_asap": "Charge ASAP",
+          "damage_risk": "Damage Risk (Sulfation / Deep Discharge)",
+          "unknown": "Unknown"
+        }
+      },
       "cranking_voltage": {
         "name": "Cranking Voltage"
+      },
+      "cranking_duration": {
+        "name": "Cranking Duration"
+      },
+      "cranking_status": {
+        "name": "Cranking Status",
+        "state": {
+          "normal": "Normal",
+          "low": "Low",
+          "degraded": "Degraded (Weak Cranking)",
+          "unknown": "Unknown"
+        }
+      },
+      "cranking_timestamp": {
+        "name": "Last Cranking"
       },
       "rssi": {
         "name": "BLE Signal (RSSI)"

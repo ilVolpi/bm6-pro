@@ -1,15 +1,20 @@
-"""Config Flow and Options Flow for BM6 Pro Battery Monitor."""
+"""Config Flow, Reconfigure Flow (MAC migration) and Options Flow for BM6 Pro."""
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
+import re
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
+from homeassistant.helpers import device_registry as dr, entity_registry as er, selector
+from homeassistant.helpers.storage import Store
 
 from .const import (
     BATTERY_TYPE_AGM,
@@ -27,6 +32,7 @@ from .const import (
     CONF_MAX_CONCURRENT_BLE,
     CONF_NAME,
     CONF_OFFLINE_MODE,
+    CONF_RAW_HISTORY_DUMP,
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
     DEFAULT_AWAY_TIMEOUT,
@@ -36,6 +42,7 @@ from .const import (
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
     DEFAULT_OFFLINE_MODE,
+    DEFAULT_RAW_HISTORY_DUMP,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SOC_MODE,
     DOMAIN,
@@ -43,14 +50,18 @@ from .const import (
     OFFLINE_MODE_UNAVAILABLE,
     SOC_MODE_DEVICE,
     SOC_MODE_VOLTAGE,
+    STORAGE_VERSION,
 )
 
+_LOGGER = logging.getLogger(__name__)
+_MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
+
 BATTERY_TYPE_OPTIONS = {
-    BATTERY_TYPE_LEAD_ACID: "Standard Lead-Acid 12V (threshold 12.25 V)",
-    BATTERY_TYPE_AGM: "AGM Battery (threshold 12.40 V)",
-    BATTERY_TYPE_EFB: "EFB Battery (threshold 12.30 V)",
-    BATTERY_TYPE_GEL: "GEL Battery (threshold 12.40 V)",
-    BATTERY_TYPE_LITHIUM: "Lithium LiFePO4 12V (threshold 12.80 V)",
+    BATTERY_TYPE_LEAD_ACID: "Standard Lead-Acid 12V (Yellow <12.35 V / Red <12.20 V)",
+    BATTERY_TYPE_AGM: "AGM Battery (Yellow <12.45 V / Red <12.30 V)",
+    BATTERY_TYPE_EFB: "EFB Battery (Yellow <12.40 V / Red <12.25 V)",
+    BATTERY_TYPE_GEL: "GEL Battery (Yellow <12.45 V / Red <12.30 V)",
+    BATTERY_TYPE_LITHIUM: "Lithium LiFePO4 12V (Yellow <12.90 V / Red <12.70 V)",
     BATTERY_TYPE_CUSTOM: "Custom Battery Curve",
 }
 
@@ -65,8 +76,100 @@ OFFLINE_MODE_OPTIONS = {
 }
 
 
+def _normalize_mac(raw: str) -> str:
+    """Normalize a MAC address string to uppercase colon-separated form."""
+    cleaned = raw.strip().upper().replace("-", ":")
+    match = re.search(r"([0-9A-F]{2}(?::[0-9A-F]{2}){5})", cleaned)
+    return match.group(1) if match else cleaned
+
+
+def _rename_file_if_exists(old_path: Path, new_path: Path) -> None:
+    """Move a WWW cranking export JSON if present (runs in executor)."""
+    if old_path.exists() and old_path != new_path:
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        old_path.replace(new_path)
+
+
+async def async_migrate_vehicle_mac(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    old_mac: str,
+    new_mac: str,
+    new_name: str,
+) -> None:
+    """Atomically migrate device, entities and persistent storage to a replacement BM6 MAC.
+
+    Preserves all existing entity_ids so Home Assistant Recorder history, Long-Term
+    Statistics, dashboards and automations continue seamlessly on hardware replacement.
+    """
+    old_mac = old_mac.upper()
+    new_mac = new_mac.upper()
+
+    domain_data = hass.data.get(DOMAIN, {})
+    coord = domain_data.get(entry.entry_id)
+    if coord is not None and hasattr(coord, "async_persist_state"):
+        await coord.async_persist_state()
+
+    if new_mac != old_mac:
+        old_slug = old_mac.lower().replace(":", "_")
+        new_slug = new_mac.lower().replace(":", "_")
+        old_store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{old_slug}")
+        new_store: Store[dict[str, Any]] = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{new_slug}")
+        try:
+            stored = await old_store.async_load()
+            if isinstance(stored, dict):
+                stored["mac"] = new_mac
+                stored["vehicle_name"] = new_name
+                await new_store.async_save(stored)
+                await old_store.async_remove()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "%s (%s -> %s): storage migration warning: %s",
+                new_name,
+                old_mac,
+                new_mac,
+                err,
+            )
+
+        try:
+            old_www = Path(hass.config.path("www", DOMAIN, f"{old_slug}_cranking.json"))
+            new_www = Path(hass.config.path("www", DOMAIN, f"{new_slug}_cranking.json"))
+            await hass.async_add_executor_job(_rename_file_if_exists, old_www, new_www)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s (%s): www cranking export rename skipped: %s", new_name, new_mac, err)
+
+    dev_reg = dr.async_get(hass)
+    device = dev_reg.async_get_device(identifiers={(DOMAIN, old_mac)})
+    if device is not None:
+        dev_reg.async_update_device(
+            device.id,
+            new_identifiers={(DOMAIN, new_mac)},
+            new_connections={(dr.CONNECTION_BLUETOOTH, new_mac)},
+            name=new_name,
+            serial_number=new_mac,
+        )
+
+    if new_mac != old_mac:
+        ent_reg = er.async_get(hass)
+        old_prefix = f"{old_mac}_"
+        for ent in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+            if ent.unique_id.startswith(old_prefix):
+                suffix = ent.unique_id[len(old_prefix) :]
+                ent_reg.async_update_entity(
+                    ent.entity_id,
+                    new_unique_id=f"{new_mac}_{suffix}",
+                )
+
+    _LOGGER.info(
+        "%s (%s -> %s): migrated BM6 device, entities and cranking archive in place",
+        new_name,
+        old_mac,
+        new_mac,
+    )
+
+
 class BM6ProConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Initial UI configuration wizard."""
+    """Initial UI configuration wizard and Reconfigure Flow."""
 
     VERSION = 1
 
@@ -91,26 +194,29 @@ class BM6ProConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            mac = user_input[CONF_MAC].strip().upper()
-            await self.async_set_unique_id(mac)
-            self._abort_if_unique_id_configured()
+            mac = _normalize_mac(user_input[CONF_MAC])
+            if not _MAC_RE.match(mac):
+                errors[CONF_MAC] = "invalid_mac"
+            else:
+                await self.async_set_unique_id(mac)
+                self._abort_if_unique_id_configured()
 
-            return self.async_create_entry(
-                title=user_input[CONF_NAME].strip(),
-                data={
-                    CONF_MAC: mac,
-                    CONF_NAME: user_input[CONF_NAME].strip(),
-                    CONF_BATTERY_TYPE: user_input[CONF_BATTERY_TYPE],
-                    CONF_SOC_MODE: user_input[CONF_SOC_MODE],
-                    CONF_CUSTOM_V_100: user_input[CONF_CUSTOM_V_100],
-                    CONF_CUSTOM_V_0: user_input[CONF_CUSTOM_V_0],
-                    CONF_SCAN_INTERVAL: user_input[CONF_SCAN_INTERVAL],
-                    CONF_AWAY_TIMEOUT: user_input[CONF_AWAY_TIMEOUT],
-                    CONF_MAX_CONCURRENT_BLE: user_input[CONF_MAX_CONCURRENT_BLE],
-                    CONF_OFFLINE_MODE: user_input[CONF_OFFLINE_MODE],
-                    CONF_HISTORY_SYNC: user_input[CONF_HISTORY_SYNC],
-                },
-            )
+                return self.async_create_entry(
+                    title=user_input[CONF_NAME].strip(),
+                    data={
+                        CONF_MAC: mac,
+                        CONF_NAME: user_input[CONF_NAME].strip(),
+                        CONF_BATTERY_TYPE: user_input[CONF_BATTERY_TYPE],
+                        CONF_SOC_MODE: user_input[CONF_SOC_MODE],
+                        CONF_CUSTOM_V_100: user_input[CONF_CUSTOM_V_100],
+                        CONF_CUSTOM_V_0: user_input[CONF_CUSTOM_V_0],
+                        CONF_SCAN_INTERVAL: user_input[CONF_SCAN_INTERVAL],
+                        CONF_AWAY_TIMEOUT: user_input[CONF_AWAY_TIMEOUT],
+                        CONF_MAX_CONCURRENT_BLE: user_input[CONF_MAX_CONCURRENT_BLE],
+                        CONF_OFFLINE_MODE: user_input[CONF_OFFLINE_MODE],
+                        CONF_HISTORY_SYNC: user_input[CONF_HISTORY_SYNC],
+                    },
+                )
 
         discovered_options: dict[str, str] = {}
         configured_macs = {
@@ -167,6 +273,88 @@ class BM6ProConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """Reconfigure an existing vehicle (e.g. replace BM6 hardware MAC while preserving history)."""
+        entry = self._get_reconfigure_entry()
+        old_mac = str(entry.data[CONF_MAC]).upper()
+        old_name = str(entry.data[CONF_NAME])
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            new_mac = _normalize_mac(user_input[CONF_MAC])
+            new_name = str(user_input.get(CONF_NAME, old_name)).strip() or old_name
+
+            if not _MAC_RE.match(new_mac):
+                errors[CONF_MAC] = "invalid_mac"
+            else:
+                other_macs = {
+                    str(e.data.get(CONF_MAC, "")).upper()
+                    for e in self._async_current_entries()
+                    if e.entry_id != entry.entry_id
+                }
+                if new_mac in other_macs:
+                    errors[CONF_MAC] = "already_configured"
+                else:
+                    await async_migrate_vehicle_mac(
+                        self.hass, entry, old_mac, new_mac, new_name
+                    )
+                    self.hass.config_entries.async_update_entry(
+                        entry,
+                        unique_id=new_mac,
+                        title=new_name,
+                        data={**entry.data, CONF_MAC: new_mac, CONF_NAME: new_name},
+                    )
+                    await self.hass.config_entries.async_reload(entry.entry_id)
+                    return self.async_abort(reason="reconfigure_successful")
+
+        other_configured_macs = {
+            str(e.data.get(CONF_MAC, "")).upper()
+            for e in self._async_current_entries()
+            if e.entry_id != entry.entry_id
+        }
+        select_options: list[selector.SelectOptionDict] = [
+            selector.SelectOptionDict(
+                value=old_mac,
+                label=f"Current: {old_mac}",
+            )
+        ]
+        seen = {old_mac}
+        for info in bluetooth.async_discovered_service_info(self.hass, connectable=True):
+            addr = info.address.upper()
+            if addr in other_configured_macs or addr in seen:
+                continue
+            name = info.name or ""
+            if name.startswith("BM6") or addr.startswith("3C:AB:72:"):
+                seen.add(addr)
+                select_options.append(
+                    selector.SelectOptionDict(
+                        value=addr,
+                        label=f"{name or 'BM6'} ({addr}) [RSSI: {info.rssi} dBm]",
+                    )
+                )
+
+        mac_selector = selector.SelectSelector(
+            selector.SelectSelectorConfig(
+                options=select_options,
+                custom_value=True,
+                mode=selector.SelectSelectorMode.DROPDOWN,
+            )
+        )
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_MAC, default=old_mac): mac_selector,
+                    vol.Required(CONF_NAME, default=old_name): str,
+                }
+            ),
+            description_placeholders={"name": old_name, "mac": old_mac},
+            errors=errors,
+        )
+
     @staticmethod
     @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
@@ -196,9 +384,14 @@ class BM6ProOptionsFlow(OptionsFlow):
         cur_conc = opts.get(CONF_MAX_CONCURRENT_BLE, data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE))
         cur_mode = opts.get(CONF_OFFLINE_MODE, data.get(CONF_OFFLINE_MODE, DEFAULT_OFFLINE_MODE))
         cur_hist = opts.get(CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC))
+        cur_raw = opts.get(CONF_RAW_HISTORY_DUMP, data.get(CONF_RAW_HISTORY_DUMP, DEFAULT_RAW_HISTORY_DUMP))
 
         return self.async_show_form(
             step_id="init",
+            description_placeholders={
+                "name": str(data.get(CONF_NAME, self._entry.title)),
+                "mac": str(data.get(CONF_MAC, "")).upper(),
+            },
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_BATTERY_TYPE, default=cur_type): vol.In(
@@ -226,6 +419,7 @@ class BM6ProOptionsFlow(OptionsFlow):
                         OFFLINE_MODE_OPTIONS
                     ),
                     vol.Required(CONF_HISTORY_SYNC, default=cur_hist): bool,
+                    vol.Required(CONF_RAW_HISTORY_DUMP, default=cur_raw): bool,
                 }
             ),
         )

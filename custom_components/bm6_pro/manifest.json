@@ -14,9 +14,16 @@
     "@ilVolpi"
   ],
   "config_flow": true,
+  "connectivity": [
+    "bluetooth"
+  ],
   "dependencies": [
     "bluetooth_adapters",
-    "recorder"
+    "frontend",
+    "http",
+    "panel_custom",
+    "recorder",
+    "websocket_api"
   ],
   "documentation": "https://github.com/ilVolpi/bm6-pro",
   "iot_class": "local_polling",
@@ -24,5 +31,5 @@
   "requirements": [
     "bleak-retry-connector>=3.4.0"
   ],
-  "version": "0.4.0"
+  "version": "0.7.1"
 }

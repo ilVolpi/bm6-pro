@@ -2,49 +2,120 @@
 
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Validate](https://github.com/ilVolpi/bm6-pro/actions/workflows/validate.yml/badge.svg)](https://github.com/ilVolpi/bm6-pro/actions/workflows/validate.yml)
 
-A local Bluetooth Low Energy (BLE) custom integration for **BM6 12V Battery Monitors** in Home Assistant, built for reliability across multi-vehicle setups and Bluetooth Proxies.
+A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
+
+> **Pre-Release (`v0.7.1`):** Public pre-release on `main` including the built-in `BM6 Pro` sidebar dashboard and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 
 ## Key Features
 
-- **Adaptive BLE Concurrency:** Configurable global connection slot management (1 to 3 simultaneous connections) to work smoothly with both single USB Bluetooth adapters and multi-slot ESP32/ESP32-S3 Bluetooth Proxies.
-- **Fast, Non-Blocking Startup:** Home Assistant boots immediately while live telemetry and background history synchronization complete asynchronously.
-- **Smart Garage / Range Presence (`In Box`):** Tracks passive BLE visibility timestamps to detect when a vehicle leaves or returns, skipping unnecessary connection attempts while away and triggering an immediate refresh upon return.
-- **Anti-`Unavailable` Resilience:** Retains the last valid readings across transient radio drops or while a vehicle is away (configurable behavior).
-- **Engine Cranking Analysis:** Captures the latest engine start event, exposing cranking voltage, cranking duration (ms), event timestamp, and the high-resolution voltage waveform for dashboard graphing.
-- **Offline History Backfill:** Automatically retrieves buffered offline samples when a vehicle comes back in range and imports them into Home Assistant Long-Term Statistics.
-- **Battery Chemistry Profiles & Sulfation Alert:** Supports **Standard Lead-Acid**, **AGM**, **EFB**, **GEL**, **Lithium (LiFePO4)**, and **Custom** voltage curves, with temperature-compensated voltage (`25 °C` normalized) and a dedicated sulfation risk binary sensor.
+- **Built-In `BM6 Pro` Sidebar Panel (Zero External Frontend Dependencies):** Automatically registers a native Home Assistant sidebar dashboard displaying every configured BM6 with a 4-color traffic-light advisory banner, chemistry-calibrated SVG voltage gauges, `24h / 7d / 30d` Recorder/LTS voltage trend charts, and interactive 100 Hz cranking waveform graphs (with archive browsing up to the last 30 starts). Users who prefer not to see it can hide it per-user from Home Assistant's native *Profile → Sidebar* settings.
+- **Serialized & Shared BLE Concurrency:** Defaults to 1 serialized connection slot (`max_concurrent_ble = 1`, configurable 1–3) shared via a global Home Assistant semaphore to prevent ESP32 Bluetooth Proxy contention and connection timeouts.
+- **Proxy-Offline Presence Guard (`Presence`):** Tracks passive BLE advertisements using monotonic scanner timestamps and monitors BLE proxy health. If the proxy goes offline, presence freezes (`unavailable`) instead of firing false `Away` transitions. Presence cursors (`last_departed`, `last_returned`, `last_seen`, `last_history_sync`) are persisted across restarts in `.storage/`.
+- **4-Level Traffic-Light Battery Advisory & Real `dV/dt` Discharge Detection:** Consolidates charge urgency into a single 4-level traffic light (`ok` Green → `charge_recommended` Yellow → `charge_asap` Red → `damage_risk` Purple) with `+0.05 V` hysteresis, `48 h` / `24 h` time-in-state escalation, proactive `<= 24 h` ETA pre-warning (from 2–7 day standby drift), and an OLS `dV/dt` active discharge detector (`30–60 min` window with `90 min` surface-charge lockout). Cranking CCA degradation (`degraded`) is tracked separately on **Cranking Status**.
+- **Multi-Week Offline Flash History Backfill (`d15505`):** Automatically retrieves buffered 2-minute flash samples upon real `Away → Home` transitions or Home Assistant downtime (up to the full `uint16` ceiling of `65,535` records / ~70 days of physical NOR flash, with automatic firmware clamping), verifies transfer integrity against the firmware's `fffefe` byte counter, discards partial boundary hours, and imports only missing completed hours into Home Assistant Long-Term Statistics (`HA 2025.11+` / `2026.11+` `StatisticMeanType.ARITHMETIC` compatible).
+- **Engine Cranking Analysis & Long-Term Archive (`d15503`):** Performs a lightweight (`0.4 s`) cranking check on every poll and captures the 100 Hz cranking voltage waveform, cranking voltage, cranking duration (`ms`), status (`normal` / `low` / `degraded`), and calibrated timestamp (`TIMESTAMP`). Archives up to **1,460** cranking curves (~2 years at 2 starts/day) in `.storage/` (outside the Recorder DB) and exports JSON snapshots to `/config/www/bm6_pro/`.
+- **Hardware Replacement Reconfigure Flow:** Swap a faulty BM6 unit in-place without losing entity IDs, Recorder history, Long-Term Statistics, or archived cranking curves.
+- **Battery Chemistry Profiles:** Supports **Standard Lead-Acid**, **AGM**, **EFB**, **GEL**, **Lithium (LiFePO4)**, and **Custom** voltage curves, with selectable native BM6 SoC or voltage-mapped SoC.
+
+---
+
+## Built-In Sidebar Panel (`BM6 Pro`)
+
+When at least one BM6 sensor is configured, **BM6 Pro** automatically appears in your Home Assistant left sidebar (`mdi:car-battery`). It adapts automatically to your Home Assistant **Light/Dark theme** and **English/Italian language** and requires no HACS frontend cards:
+
+- **Fleet Summary Bar:** Instant counts of total vehicles, in-range, actively charging, and requiring attention.
+- **4-Color Traffic-Light Banner:** Green (`OK`), Yellow (`Charge Recommended`), Red (`Charge ASAP`), Purple (`Damage Risk`) with reason tags and proactive ETA estimates.
+- **Chemistry-Calibrated Voltage Gauge:** Colored arc zones mapped dynamically to each vehicle's exact battery profile (`Lead-Acid`, `AGM`, `EFB`, `GEL`, `LiFePO4`, `Custom`), alongside SoC, Temperature, State, and Drift/Lockout guard.
+- **Interactive Voltage Trend (`24h / 7d / 30d`):** Queries Home Assistant Recorder/LTS (`5-minute` / `hourly` mean + min–max envelope) with Yellow/Red threshold guides.
+- **Interactive 100 Hz Cranking Waveform:** Plots the captured starter voltage dip (`10 ms/sample`), highlights the minimum voltage, and lets you browse archived cranking events.
+
+*Tip:* To hide the sidebar entry for an individual user account, press and hold the Home Assistant sidebar header (or go to **Profile → Change the order and hide items from the sidebar**).
+
+---
+
+## Official Alert Blueprint (One-Click Import)
+
+Instead of creating manual automations for each vehicle, import the official **Multi-Vehicle Battery & Cranking Alert Blueprint** directly into Home Assistant:
+
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FilVolpi%2Fbm6-pro%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fbm6_pro_battery_alert.yaml)
+
+**What it handles with a single automation:**
+- Monitors **all selected BM6 vehicles** via their `Battery Advisory` sensors (`Yellow` / `Red` / `Purple` configurable threshold), ignoring startup and proxy-offline `unavailable` noise.
+- **Auto-clears notifications** (both Home Assistant sidebar Persistent Notifications and Mobile App push notifications via `tag` / `clear_notification`) when a battery returns to `OK` or starts charging.
+- **Tap-to-open `/bm6-pro`:** Tapping a push notification on Android or iOS opens the built-in `BM6 Pro` sidebar panel directly.
+- **Degraded Cranking (Weak CCA) alerts:** Listens to `bm6_pro_cranking_recorded` for monitored vehicles and warns when starter cranking is weak despite a charged battery.
+- **Quiet Hours & Custom Actions:** Suppresses non-critical alerts overnight (Purple `Damage Risk` always bypasses quiet hours) and exposes `custom_actions` for Telegram, Pushover, Email, or TTS.
 
 ---
 
 ## Entities Created per Vehicle
 
-| Entity | Platform | Description |
-| :--- | :--- | :--- |
-| **Voltage** | `sensor` (`V`) | Real-time battery terminal voltage |
-| **State of Charge** | `sensor` (`%`) | Battery charge percentage (device algorithm or direct voltage curve) |
-| **Temperature** | `sensor` (`°C`) | Battery sensor temperature |
-| **State** | `sensor` | Operating state (`charging`, `resting`, `discharging`, `low`, `away`) |
-| **Cranking Voltage** | `sensor` (`V`) | Latest start voltage dip, with duration (ms), timestamp, and waveform attributes |
-| **Compensated Voltage (25°C)** | `sensor` (`V`, diagnostic) | Temperature-normalized resting voltage |
-| **BLE Signal (RSSI)** | `sensor` (`dBm`, diagnostic) | Passive BLE signal strength |
-| **In Box** | `binary_sensor` | Vehicle presence within Bluetooth range |
-| **Sulfation Risk** | `binary_sensor` | Alerts when resting compensated voltage stays below the chemistry threshold |
+| Entity | Platform | Category | Description |
+| :--- | :--- | :--- | :--- |
+| **Voltage** | `sensor` (`V`) | Primary | Instantaneous battery terminal voltage |
+| **State of Charge** | `sensor` (`%`) | Primary | Battery SoC (native BM6 algorithm or voltage curve) |
+| **Temperature** | `sensor` (`°C`) | Primary | Battery terminal temperature |
+| **State** | `sensor` (`enum`) | Primary | `charging`, `resting`, `discharging` (OLS `dV/dt`), `low`, `away`, `unknown` |
+| **Battery Advisory** | `sensor` (`enum`) | Primary | 4-level traffic light: `ok` (Green), `charge_recommended` (Yellow), `charge_asap` (Red), `damage_risk` (Purple), `unknown` |
+| **Cranking Voltage** | `sensor` (`V`) | Primary | Latest cranking voltage dip, with pre-crank drop and 100 Hz waveform attributes |
+| **Cranking Duration** | `sensor` (`ms`) | Primary | Starter cranking duration for native HA history and LTS trends |
+| **Cranking Status** | `sensor` (`enum`) | Primary | `normal`, `low`, `degraded` (weak cranking despite charged battery), `unknown` |
+| **Last Cranking** | `sensor` (`timestamp`) | Primary | Exact date/time and live relative age of the latest cranking event |
+| **Presence** | `binary_sensor` (`presence`) | Primary | Vehicle BLE presence within range (freezes `unavailable` if proxy is offline) |
+| **Compensated Voltage (25°C)** | `sensor` (`V`) | Diagnostic | Temperature-normalized resting voltage (`+1.2 mV/°C` OCV lead-acid compensation) |
+| **BLE Signal (RSSI)** | `sensor` (`dBm`) | Diagnostic | Passive BLE signal strength |
+| **Sync Now** | `button` | Diagnostic | Triggers an immediate serialized BLE poll (`80` history records + cranking + live) |
 
 ---
 
-## Installation
+## Services & Events
+
+### `bm6_pro.sync_now`
+Forces an immediate serialized BLE poll with optional custom or full flash history retrieval and returns transfer integrity diagnostics (`ack_count`, `trailer_records`, `parsed_samples`, `chunks`, `integrity_ok`, `elapsed_ms`, `imported_hours`, `skipped_existing_hours`, `raw_dump_path`).
+
+```yaml
+action: bm6_pro.sync_now
+data:
+  device_id: "<select vehicle>"  # Optional UI picker (or use mac; omit both to sync all vehicles)
+  full_history: true             # Requests 65535 records (firmware auto-clamps to actual flash)
+  import_to_recorder: true       # Imports verified full completed hours into HA Long-Term Statistics
+  overwrite_existing: false      # Default false fills only missing hours; set true to force rewrite
+  save_raw_dump: false           # Optional: archive raw decrypted hex dump to /config/bm6_pro_dumps/
+```
+
+### `bm6_pro.get_cranking_history`
+Returns archived 100 Hz cranking curves stored in `.storage/` (up to `1,460` events per vehicle).
+
+```yaml
+action: bm6_pro.get_cranking_history
+data:
+  mac: "AA:BB:CC:DD:EE:FF"
+  limit: 20
+  include_samples: true
+```
+
+### Event: `bm6_pro_cranking_recorded`
+Fired whenever a new (non-duplicate) cranking event is captured, carrying voltage, duration, pre-crank drop, status, timestamp, battery temperature, and resting SoC.
+
+---
+
+## Requirements & Installation
+
+- **Home Assistant:** `2025.11.0` or newer
+- **Bluetooth:** Local Bluetooth adapter or ESPHome Bluetooth Proxy (`connectable: true`)
 
 ### Option 1: HACS (Custom Repository)
 1. Open **HACS** in Home Assistant.
-2. Click the three dots in the top right corner and select **Custom repositories**.
+2. Open the top-right menu (`⋮`) → **Custom repositories**.
 3. Add `https://github.com/ilVolpi/bm6-pro` with category **Integration**.
-4. Search for **BM6 Pro Battery Monitor**, install it, and restart Home Assistant.
+4. Search for **BM6 Pro Battery Monitor**, install it (enable *Show beta versions* for pre-releases if needed), and restart Home Assistant.
 
 ### Option 2: Manual Installation
-1. Copy the `custom_components/bm6_pro` directory into your Home Assistant `/config/custom_components/` folder.
+1. Copy `custom_components/bm6_pro` into your Home Assistant `/config/custom_components/` directory.
 2. Restart Home Assistant.
 
 ---
@@ -53,15 +124,39 @@ A local Bluetooth Low Energy (BLE) custom integration for **BM6 12V Battery Moni
 
 1. Go to **Settings → Devices & Services → + Add Integration**.
 2. Search for **BM6 Pro Battery Monitor** (or accept an auto-discovered `BM6` device).
-3. Select the vehicle's MAC address, set a friendly name, choose the battery chemistry profile, and adjust polling / Bluetooth concurrency options as needed.
-4. *(Important)* If you previously used another BM6 integration on the same sensor, disable or remove it first so only one integration claims the BLE connection.
+3. Select the vehicle's MAC address, set a friendly name, choose the battery chemistry profile, and adjust polling interval (`300 s` default recommended for ESP32 proxies) and concurrency (`1` recommended).
+4. *(Important)* Disable or remove any other BM6 integration targeting the same MAC address so only one integration claims GATT connections.
+5. **Replacing a BM6 Sensor:** Use **Settings → Devices & Services → BM6 Pro → `⋮` → Reconfigure** on the vehicle entry to assign a new MAC address while preserving all entity IDs, Recorder Long-Term Statistics, and archived cranking curves.
+
+---
+
+## Offline Raw Dump Analysis & Community Dataset (`tools/bm6_analyzer.py`)
+
+If you enable **Archive Raw Flash Dumps** in vehicle Options (or pass `save_raw_dump: true` to `bm6_pro.sync_now`), verified raw `d15505` dumps are stored as compact `.json.gz` files under `/config/bm6_pro_dumps/<mac>/` (outside `/www/`).
+
+Use the standalone zero-dependency script `tools/bm6_analyzer.py` outside Home Assistant to:
+- **Stitch multi-month timelines (>70 days):** `python3 tools/bm6_analyzer.py stitch ./bm6_pro_dumps/<mac>/ --csv timeline.csv`
+- **Extract charging episodes (alternator vs maintainer research):** `python3 tools/bm6_analyzer.py episodes ./bm6_pro_dumps/<mac>/ --csv episodes.csv`
+- **Export a shareable bundle (always pseudonymized):**
+  ```bash
+  # Vehicle name and raw MAC are always stripped; vehicle_id is derived via HMAC-SHA256
+  # using a persistent local secret salt (~/.bm6_pro_salt, never exported).
+  # Omit --contributor for an anonymous data donation (only valid GitHub handles are accepted).
+  python3 tools/bm6_analyzer.py export ./bm6_pro_dumps/<mac>/ -o share_bundle.json.gz     --contributor @your_github_handle     --vehicle-type motorcycle --charger "OptiMate 4" --alternator standard
+  ```
+  > **Privacy note:** While `vehicle_name` and raw BLE MAC addresses are always removed/pseudonymized (preventing offline OUI brute-force reversal), raw dumps retain **absolute UTC timestamps** and **`in_box` presence flags**, which reflect garage departure/return schedules.
+
+---
+
+## Protocol Documentation & Changelog
+
+- Technical BLE reverse-engineering notes, frame formats, flash behavior, and open questions: **[docs/PROTOCOL.md](docs/PROTOCOL.md)**
+- Version history and release notes: **[CHANGELOG.md](CHANGELOG.md)**
 
 ---
 
 ## Questions & Contributions
 
-Have questions about the internals, want to share feedback, or need help tuning your setup? Feel free to open an [Issue](https://github.com/ilVolpi/bm6-pro/issues) on GitHub!
-
----
+Have feedback, hardware observations, or pull requests? Open an [Issue](https://github.com/ilVolpi/bm6-pro/issues) on GitHub.
 
 Created by **Alessandro Volpi** ([@ilVolpi](https://github.com/ilVolpi)) 🦊

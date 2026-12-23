@@ -1,0 +1,120 @@
+# Changelog
+
+All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
+
+## [0.7.1] - 2026-12-23 (Public `main` Pre-Release)
+### Added
+- **Official Multi-Vehicle Alert Blueprint (`blueprints/automation/bm6_pro_battery_alert.yaml`):** One-click importable Home Assistant Blueprint (badge added to `README.md`) covering all BM6 vehicles in a single automation:
+  - Configurable minimum severity (`Yellow` / `Red` / `Purple`) with startup and `unavailable` noise filtering.
+  - Native Home Assistant Persistent Notifications (default ON) + Mobile App Companion push notifications (`tag`, `group`, Android/iOS priority, tap-to-open `/bm6-pro`) with automatic `clear_notification` / dismissal on return to `OK`.
+  - Optional alerts for `degraded` CCA (and optionally `low`) cranking events matched to monitored vehicles.
+  - Overnight Quiet Hours (always bypassed by critical Purple `damage_risk` alerts) and `custom_actions` hook for Telegram, Pushover, Email, or TTS.
+- **Cranking Event Enrichment (`coordinator.py`):** Added `computed_status` (`normal` / `low` / `degraded`) to the `bm6_pro_cranking_recorded` event payload (100% backward-compatible).
+
+## [0.7.0] - 2026-12-23 (First Public `main` Pre-Release)
+### Added
+- **Built-In `BM6 Pro` Sidebar Panel (`frontend.py`, `frontend/bm6-pro-panel.js`):** Automatically registers a zero-dependency ES Module Home Assistant sidebar dashboard (`mdi:car-battery`, default ON, hideable per-user via HA's native sidebar customization, and auto-unregistered when the last vehicle is removed).
+  - **Fleet Summary Bar:** Live counts of configured vehicles, in-range, charging, and attention alerts.
+  - **4-Color Traffic-Light Advisory Banner:** Dynamic Green / Yellow / Red / Purple status with localized reasons and proactive ETA estimates.
+  - **Chemistry-Calibrated Arc-Pointer SVG Gauge & Live/Cached Freshness Indicators:** Semi-circular gauge with an arc-mounted pointer (zero overlap with center voltage text) calibrated to each vehicle's battery profile, paired with explicit `Live` vs `Cached` age badges and automatic monochrome desaturation when telemetry is historical (Away, Proxy Offline, Read Error, or outdated). Persists `last_telemetry` and `last_poll_success` in `.storage/` across restarts and normalizes legacy archived cranking entries (`pre_crank_voltage`, `voltage_drop`, `computed_status`).
+  - **Interactive Recorder/LTS Voltage Trend (`24h` / `7d` / `30d`):** Backed by a dedicated `bm6_pro/history` WebSocket API reading Recorder short-term (`5minute`) and Long-Term (`hour`) mean/min/max statistics with Yellow/Red reference lines and hover tooltips.
+  - **Interactive 100 Hz Cranking Waveform Viewer:** Plots `d15503` starter dips (`10 ms/sample`) with `9.6 V` threshold line, dip marker, hover tooltip, and a dropdown selector to inspect up to the last 30 archived starts from `.storage/`.
+  - **Native HA UX:** Full Light/Dark theme support, English/Italian localization, mobile `<ha-menu-button>`, live state updates, per-vehicle `Sync` and global `Sync All` actions.
+- **Authenticated WebSocket API (`frontend.py`):** Added `bm6_pro/dashboard` and `bm6_pro/history` commands backed directly by EntityRegistry, DeviceRegistry, coordinator state, `.storage/` archive, and HA Recorder statistics.
+### Changed
+- **Public Pre-Release Hygiene:** Removed personal example MAC addresses and private vehicle names from `services.yaml`, `README.md`, `bm6_protocol.py`, `const.py`, and `coordinator.py`; generalized Italian UI translations (`in portata` / `Fuori portata`); added `frontend`, `http`, `panel_custom`, and `websocket_api` to `manifest.json` dependencies.
+
+## [0.6.0] - 2026-12-23
+### Breaking Changes
+- **Consolidated Redundant Alerts:** Removed the redundant `Sulfation Risk` and `Charge Recommended` binary sensors (automatically cleaned up from the Entity Registry on startup) and consolidated all charge/sulfation urgency into the single 4-level traffic-light **`Battery Advisory`** sensor.
+- **Separated SoH/Cranking Degradation from Charge Advisory:** Removed `battery_degraded` from `Battery Advisory` and moved it to **`Cranking Status`** (`normal`, `low`, `degraded`, `unknown`) so the traffic light strictly answers *"how urgently does this battery need charging?"* without conflating weak CCA on a charged battery.
+- **Renamed `In Box` Display Name:** Renamed `In Box` to **`Presence`** (`Presenza` in Italian) while preserving the `{mac}_in_box` `unique_id` for full backward compatibility with existing automations and history.
+### Added
+- **4-Level Traffic-Light `Battery Advisory` (Green / Yellow / Red / Purple):**
+  - `ok` (Green) → `charge_recommended` (Yellow) → `charge_asap` (Red, margin before damage) → `damage_risk` (Purple, sulfation for lead-acid / deep discharge for LiFePO4).
+  - Profile-specific dual thresholds (`+0.05 V` recovery hysteresis to prevent border oscillation), persistent time-in-state escalation (`48 h` Yellow → Red, `24 h` Red → Purple in `.storage/`), and proactive pre-warning (`<= 24 h` ETA to Yellow, `<= 12 h` ETA to Purple on active discharge).
+  - Exposes `level_color`, thresholds, `yellow_since`, `red_since`, `voltage_slope_v_per_h`, `daily_drift_v`, `estimated_hours_to_charge`, `estimated_hours_to_damage`, and `post_charge_lockout` as attributes.
+- **True `dV/dt` Active `Discharging` Detector (`coordinator.py`):** Replaced the misleading static-voltage `discharging` state with a real OLS linear-regression slope detector on temperature-compensated resting voltage (`v25`) over a 30–60 minute sliding window (`slope <= -0.06 V/h`, net drop `<= -0.04 V`, no rebound), protected by a 90-minute post-charge surface-charge lockout (`v25 > v100` guard) and paired with a 2–7 day hourly standby drift estimator.
+### Improved
+- **Cleaner Debug Logs:** Set `DataUpdateCoordinator(name=self.log_label)` so Home Assistant's internal `Finished fetching ...` debug line also displays `Friendly Name (MAC)`.
+- **Protocol Docs (`docs/PROTOCOL.md`):** Documented the transient `fefefe` / `fffefe00000c` probe response observed during live 2-minute flash writes.
+
+## [0.5.1] - 2026-12-23
+### Added
+- **Opt-In Raw Flash History Archive (`coordinator.py`, `bm6_protocol.py`, `config_flow.py`, `services.yaml`):** Added optional per-vehicle setting (`raw_history_dump`, default `false`) and per-call `save_raw_dump` flag on `bm6_pro.sync_now` to archive verified decrypted `d15505` hex payloads as immutable `.json.gz` snapshots under `/config/bm6_pro_dumps/<mac>/` (kept outside `/www/` for privacy). When enabled, also triggers a 14-day periodic incremental snapshot for long-parked vehicles so continuous archives exceed the ~70-day NOR flash ring buffer.
+- **Standalone Offline Analyzer & Community Exporter (`tools/bm6_analyzer.py`):** Pure Python stdlib CLI supporting:
+  - `stitch`: hex-block aligned multi-dump stitching and deduplication (removing `±120 s` jitter) with CSV export.
+  - `episodes`: charging episode extraction with voltage variance/step, `ΔT`, flags, zeros, and markers to test alternator vs smart-maintainer classification hypotheses.
+  - `export`: always-on pseudonymization stripping `vehicle_name` and raw MACs via HMAC-SHA256 with a local persistent 128-bit secret salt (`~/.bm6_pro_salt`, never exported) to prevent offline OUI brute-force reversal, plus strictly validated optional GitHub handle (`--contributor @username`; emails rejected; omit for anonymous donations) and ground-truth vehicle/charger metadata.
+### Changed
+- **Manifest Category (`manifest.json`):** Set primary Marketplace category to `"vehicles_transport"` alongside `"energy.meters_monitoring"` (`"connectivity": ["bluetooth"]`).
+
+## [0.5.0] - 2026-12-23
+### Added
+- **Gap-Safe Recorder Backfill (`overwrite_existing: false` default):** `_async_import_history_to_recorder()` now queries Home Assistant Recorder Long-Term Statistics (`statistics_during_period`) before importing and skips hours that already have live data, filling only genuine gaps (`skipped_existing_hours` reported in service response). Pass `overwrite_existing: true` on `bm6_pro.sync_now` to intentionally rewrite existing hourly statistics (e.g., after a parsing fix or development migration).
+- **Hardware Replacement Reconfigure Flow (`config_flow.py`):** Added native `Reconfigure` flow (`async_step_reconfigure`) to replace a vehicle's BM6 MAC address (or rename the vehicle) with atomic in-place migration of `DeviceRegistry`, `EntityRegistry` unique IDs (preserving every `entity_id` for 100% Recorder/LTS continuity), `.storage/` cranking archive, and `/config/www/bm6_pro/` JSON export.
+- **UI Vehicle & MAC Clarity:** Exposed Bluetooth `connections` and `serial_number` (MAC) in `DeviceInfo`, added `{name}` / `{mac}` banner to Options and Reconfigure flows, and added a native `Vehicle` (`device_id`) selector to `bm6_pro.sync_now` and `bm6_pro.get_cranking_history`.
+- **Production Logging Hygiene:** Logs the loaded integration version once at startup (read dynamically from `manifest.json`), prefixes all coordinator and BLE protocol logs uniformly with `Friendly Name (MAC)`, and moves verbose per-poll / `d15505` transport lines to `DEBUG` while emitting a single concise `INFO` summary per completed history sync.
+- **HACS / Marketplace Manifest Metadata:** Added `"categories": ["energy.meters_monitoring"]` and `"connectivity": ["bluetooth"]` to `manifest.json` to clear HACS Validation warnings.
+### Fixed
+- **Duplicate `Sync Now` Button Queueing (`coordinator.py`):** Added in-flight coalescing in `async_manual_sync()` so repeated button clicks while waiting on the shared BLE semaphore join the active request instead of stacking multiple back-to-back BLE polls.
+
+## [0.4.9] - 2026-12-23
+### Fixed
+- **Manual Sync race condition (`coordinator.py`):** Serialized `async_manual_sync()` with a per-vehicle lock, a generation sequence token, and semaphore-interior parameter snapshotting. Manual `bm6_pro.sync_now` calls can no longer be swallowed or cleared by an in-flight startup/periodic poll and bypass the 10-second Home Assistant coordinator debouncer via `async_refresh()`.
+- **False multi-hour startup backfills (`coordinator.py`, `const.py`):** Registered an `EVENT_HOMEASSISTANT_STOP` listener to persist `last_seen` before HA restarts (since HA core restarts do not call `async_unload_entry`) plus a 30-minute throttled periodic checkpoint to limit worst-case gap after hard power loss.
+### Packaging & Docs
+- Included complete repository layout in release archives (`config_flow.py`, local `brand/` icons for HA 2026.3+, `.github/workflows/validate.yml`, `.gitignore`, `LICENSE`, `hacs.json`).
+- Raised minimum `homeassistant` version in `hacs.json` from `2024.6.0` to `2025.11.0` to match the `StatisticMeanType` / `unit_class` Recorder API used in `coordinator.py`.
+- Updated `README.md`, added `CHANGELOG.md`, and published reverse-engineering reference in `docs/PROTOCOL.md`.
+
+## [0.4.8] - 2026-12-23
+### Fixed
+- **Full-flash integrity validation (`bm6_protocol.py`):** Validated `d15505` transfer integrity directly against the BM6 firmware's own `fffefe` byte count (`0 <= payload_bytes - (trailer - 9) < 160`) instead of `ack_count * 4 + 9`. Fixes false `integrity_ok = False` rejections when a saturated NOR ring buffer stops at an intact sector boundary below `ack_count` while still detecting any single dropped or duplicated 160-byte BLE chunk.
+- **Padding exclusion (`bm6_protocol.py`):** Trimmed parsing at `trailer_declared_bytes - 9` so trailing 160-byte BLE chunk padding is no longer counted in `zero_words`, and exposed `trailer_records` in `HistoryTransferStats`.
+### Changed
+- Raised `HISTORY_RETURN_MAX_RECORDS` from `30000` to `65535` (~91 days protocol ceiling) after field verification of automatic firmware clamping on both partial and saturated flash.
+
+## [0.4.7] - 2026-12-22
+### Added
+- Full `uint16` flash history support (`65535` records, `120 s` global timeout) and `full_history: true` flag on `bm6_pro.sync_now`.
+- Automatic circular ring-buffer wrap-around detection (`wrap_detected_at_record`) with overlap verification and erased-flash (`0xFFFFFFFF`) boundary detection (`first_ff_record`, `ff_words`).
+- Integrity-gated Recorder import (`integrity_ok == True` required) with up to 2 automatic retries on corrupted `Away → Home` transfers.
+- Persisted `last_history_sync` cursor in `.storage/`.
+### Changed
+- Separated history caps: fast UI `Sync Now` button (`80` records) vs automatic `Away → Home` incremental backfill (`30000` verified ceiling) vs on-demand full flash (`65535`).
+
+## [0.4.6] - 2026-12-22
+### Fixed
+- **Recorder DB write amplification (`sensor.py`, `coordinator.py`):** Removed `history_samples` (~6.4 KB JSON) and `last_poll_success` from `BM6StateSensor` attributes, eliminating ~7.3 MB/day of redundant Recorder attribute writes and removing the 16 KB attribute cap blocker for multi-day dumps.
+- **Partial-hour Recorder overwrites (`coordinator.py`):** Excluded ongoing current hours and truncated oldest boundary hours (`oldest_ts.minute > 4`), required `>= 20/30` samples per hour, and scoped automatic imports to the actual `Away` / downtime window.
+- **Startup backfill hygiene:** Persisted `last_departed`, `last_returned`, and `last_seen` in `.storage/` and skipped `d15505` on routine HA restarts without real gaps (`< 10 min`).
+### Added
+- Inter-packet inactivity watchdog (`3.5 s` per chunk) and `fffefe` byte-length verification (`HistoryTransferStats`) for `d15505`.
+- Diagnostic `bm6_pro.sync_now` service with configurable `history_records` and `import_to_recorder` (default `false`).
+
+## [0.4.5] - 2026-12-22
+### Fixed
+- **Home Assistant 2026.11+ Recorder compatibility (`coordinator.py`):** Replaced removed `has_mean=True` in `StatisticMetaData` with `mean_type=StatisticMeanType.ARITHMETIC` and explicit `unit_class` (`ElectricPotentialConverter`, `TemperatureConverter`, `None` for `%`), and guarded Recorder imports so statistics errors never abort live BLE updates.
+- **OptiMate false cranking timestamps (`bm6_protocol.py`):** Prioritized empirically calibrated `header_p3 * 120 s` (`p3_2min`) over history fallback and stopped treating `flag == 2` charging-onset pulses from smart maintainers as cranking timestamps.
+
+## [0.4.4] - 2026-12-22
+### Added
+- Dedicated `Last Cranking` (`cranking_timestamp`, `SensorDeviceClass.TIMESTAMP`) sensor displaying live relative age and exact timestamp.
+- Expanded rolling cranking archive (`CRANKING_ARCHIVE_MAX`) and `bm6_pro.get_cranking_history` limit from `365` to `1,460` curves (~2 years at 2 starts/day).
+### Fixed
+- **Unlocked `d15505` flash history on ESPHome BLE Proxy (`bm6_protocol.py`):** Added Android-matched inter-command pacing (`250 ms` after `d15501`, `80 ms` after `d15502`), resolving silent `d15505` drops (`ack=False`) across all BM6 units.
+
+## [0.4.3] - 2026-12-21
+### Added
+- Dedicated native entities: `Cranking Duration (ms)`, `Cranking Status (enum)`, `Battery Advisory (enum)`, `Charge Recommended (binary_sensor)`, and diagnostic `Sync Now (button)`.
+- Lightweight `d15503` check (`0.4 s` post-ACK wait) on every regular poll to catch engine starts inside the garage without requiring an `Away → Home` transition.
+- Persistent cranking archive in `.storage/`, `bm6_pro_cranking_recorded` event, `bm6_pro.get_cranking_history` service, and atomic JSON export to `/config/www/bm6_pro/`.
+- Proxy-offline guard: freezes presence and state entities to `unavailable` when the serving BLE scanner/proxy disconnects.
+- Shared BLE semaphore (`box_ble_shared_semaphore`) defaulting to 1 serialized connection slot (`DEFAULT_SCAN_INTERVAL = 300 s`, `DEFAULT_MAX_CONCURRENT_BLE = 1`).
+### Fixed
+- Corrected lead-acid resting OCV thermal coefficient to `+0.0012 V/°C` (`+1.2 mV/°C`) and fixed `d15503` parsing (`d15503ff` is command ACK, not empty buffer; `fffefe` boundary check across chunks; `header_p3` calibrated to `120 s/tick`).
+
+## [0.4.0] - 2026-12-02
+### Added
+- Initial public release with UI Config/Options Flow, BLE auto-discovery, AES-128-ECB BM6 codec, adaptive BLE concurrency, presence detection (`In Box`), chemistry profiles, sulfation risk sensor, and basic cranking/history support.

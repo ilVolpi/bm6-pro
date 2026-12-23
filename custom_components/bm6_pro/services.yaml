@@ -1,0 +1,91 @@
+get_cranking_history:
+  name: Get Cranking History
+  description: Retrieve archived 100 Hz cranking curves stored outside the Home Assistant Recorder.
+  fields:
+    device_id:
+      name: Vehicle
+      description: Select a configured BM6 Pro vehicle (leave empty to return all configured vehicles).
+      required: false
+      selector:
+        device:
+          integration: bm6_pro
+    mac:
+      name: MAC Address (Optional Override)
+      description: Optional BM6 MAC address (e.g. AA:BB:CC:DD:EE:FF). Used if Vehicle is not selected.
+      required: false
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:
+    limit:
+      name: Limit
+      description: Maximum number of most recent cranking events to return per vehicle (1-1460).
+      required: false
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 1460
+          mode: box
+    include_samples:
+      name: Include Waveform Samples
+      description: Include the full 100 Hz voltage sample arrays in the response.
+      required: false
+      default: true
+      selector:
+        boolean:
+
+sync_now:
+  name: Sync Now (Diagnostic / Full History)
+  description: Force a serialized BLE poll with a configurable d15505 flash history dump (up to 65535 records) and return integrity + import diagnostics.
+  fields:
+    device_id:
+      name: Vehicle
+      description: Select a configured BM6 Pro vehicle (recommended when running large history dumps; leave empty to sync all vehicles sequentially).
+      required: false
+      selector:
+        device:
+          integration: bm6_pro
+    mac:
+      name: MAC Address (Optional Override)
+      description: Optional BM6 MAC address (e.g. AA:BB:CC:DD:EE:FF). Used if Vehicle is not selected.
+      required: false
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:
+    full_history:
+      name: Download Full Flash History (65535)
+      description: Override history_records and request the maximum uint16 count (65535 records; BM6 firmware auto-clamps to actual flash content).
+      required: false
+      default: false
+      selector:
+        boolean:
+    history_records:
+      name: History Records (120 s each)
+      description: Number of flash records to request when full_history is false (80 = 2h40m, 720 = 1d, 21600 = 30d, 65535 = full flash).
+      required: false
+      default: 80
+      selector:
+        number:
+          min: 0
+          max: 65535
+          mode: box
+    import_to_recorder:
+      name: Import to Recorder Statistics
+      description: Import verified full completed hours into Home Assistant Long-Term Statistics (only executes when integrity_ok is true).
+      required: false
+      default: false
+      selector:
+        boolean:
+    overwrite_existing:
+      name: Overwrite Existing Recorder Hours
+      description: When false (default), only fills missing hourly gaps in Recorder LTS without touching existing live data. Set true to force-rewrite existing hours (e.g. after a parsing fix).
+      required: false
+      default: false
+      selector:
+        boolean:
+    save_raw_dump:
+      name: Save Raw Flash Dump (.json.gz)
+      description: Archive the verified raw decrypted d15505 hex payload to /config/bm6_pro_dumps/<mac>/ for external offline analysis with tools/bm6_analyzer.py (if omitted, uses the vehicle's option setting).
+      required: false
+      selector:
+        boolean:

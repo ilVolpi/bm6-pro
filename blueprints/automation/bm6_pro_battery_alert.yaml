@@ -1,0 +1,394 @@
+blueprint:
+  name: BM6 Pro — Multi-Vehicle Battery & Cranking Alerts
+  description: >-
+    Monitor one or more BM6 Pro Battery Monitor vehicles with a single automation.
+    Sends severity-aware alerts when Battery Advisory crosses your chosen threshold
+    (Yellow / Red / Purple), optionally alerts on Degraded/Low engine cranking,
+    auto-clears notifications when a battery returns to OK, and opens the built-in
+    BM6 Pro dashboard on tap.
+  domain: automation
+  source_url: https://github.com/ilVolpi/bm6-pro/blob/main/blueprints/automation/bm6_pro_battery_alert.yaml
+  homeassistant:
+    min_version: 2025.11.0
+  input:
+    advisory_sensors:
+      name: Battery Advisory Sensors
+      description: >-
+        Select the **Battery Advisory** sensor (`sensor.<vehicle>_battery_advisory`)
+        for each vehicle you want to monitor.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - integration: bm6_pro
+              domain: sensor
+              device_class: enum
+
+    min_advisory_level:
+      name: Minimum Advisory Severity
+      description: Lowest traffic-light level that triggers a battery charge alert.
+      default: charge_recommended
+      selector:
+        select:
+          options:
+            - label: "Yellow — Charge Recommended (and Red / Purple)"
+              value: charge_recommended
+            - label: "Red — Charge ASAP (and Purple Damage Risk)"
+              value: charge_asap
+            - label: "Purple — Damage Risk only"
+              value: damage_risk
+
+    notify_on_degraded_cranking:
+      name: Alert on Degraded Cranking (Weak CCA)
+      description: >-
+        Send an alert when a monitored vehicle records weak starter cranking
+        despite a charged battery (`degraded` CCA).
+      default: true
+      selector:
+        boolean: {}
+
+    notify_on_low_cranking:
+      name: Also Alert on Low Cranking Voltage
+      description: >-
+        When enabled together with cranking alerts, also notify on `low` cranking
+        voltage (even if the battery was partially discharged before starting).
+      default: false
+      selector:
+        boolean: {}
+
+    notify_services:
+      name: Mobile App Notify Actions (Optional)
+      description: >-
+        Comma-separated list of Home Assistant Mobile App notify actions
+        (e.g. `notify.mobile_app_pixel_8, notify.mobile_app_iphone`).
+        Leave empty to use only Home Assistant Persistent Notifications or Custom Actions.
+      default: ""
+      selector:
+        text: {}
+
+    use_persistent_notification:
+      name: Home Assistant Persistent Notifications
+      description: >-
+        Create and auto-dismiss alerts in the Home Assistant left sidebar
+        Notifications panel (works without any mobile app configured).
+      default: true
+      selector:
+        boolean: {}
+
+    auto_clear_on_ok:
+      name: Auto-Clear Alert When Battery Returns to OK
+      description: >-
+        Automatically dismiss the persistent notification and clear the Mobile App
+        push notification (using the matching tag) when Battery Advisory returns to `ok`.
+      default: true
+      selector:
+        boolean: {}
+
+    quiet_hours_enabled:
+      name: Enable Quiet Hours
+      description: >-
+        Suppress Yellow, Red, and Cranking notifications during quiet hours.
+        Critical **Purple (Damage Risk)** alerts always bypass quiet hours.
+      default: false
+      selector:
+        boolean: {}
+
+    quiet_start:
+      name: Quiet Hours Start
+      default: "22:30:00"
+      selector:
+        time: {}
+
+    quiet_end:
+      name: Quiet Hours End
+      default: "07:30:00"
+      selector:
+        time: {}
+
+    panel_url:
+      name: Dashboard Tap URL
+      description: Home Assistant path opened when tapping the mobile notification.
+      default: /bm6-pro
+      selector:
+        text: {}
+
+    custom_actions:
+      name: Custom Notification Actions (Optional)
+      description: >-
+        Optional extra actions (e.g. Telegram, Pushover, Email, TTS).
+        Available template variables: `vehicle_name`, `alert_kind` (`advisory`,
+        `cranking`, `resolved`), `alert_level`, `alert_title`, `alert_message`, `panel_url`.
+      default: []
+      selector:
+        action: {}
+
+mode: parallel
+max: 10
+
+triggers:
+  - trigger: state
+    id: advisory
+    entity_id: !input advisory_sensors
+    to:
+      - "ok"
+      - "charge_recommended"
+      - "charge_asap"
+      - "damage_risk"
+    not_from:
+      - "unavailable"
+      - "unknown"
+
+  - trigger: event
+    id: cranking
+    event_type: bm6_pro_cranking_recorded
+
+variables:
+  in_advisory_sensors: !input advisory_sensors
+  in_min_level: !input min_advisory_level
+  in_crank_degraded: !input notify_on_degraded_cranking
+  in_crank_low: !input notify_on_low_cranking
+  in_notify_services_raw: !input notify_services
+  in_use_persistent: !input use_persistent_notification
+  in_auto_clear: !input auto_clear_on_ok
+  in_quiet_enabled: !input quiet_hours_enabled
+  in_quiet_start: !input quiet_start
+  in_quiet_end: !input quiet_end
+  panel_url: !input panel_url
+
+  notify_list: >-
+    {% set raw = in_notify_services_raw | default('', true) | string %}
+    {% set ns = namespace(items=[]) %}
+    {% for part in raw.split(',') %}
+      {% set svc = part | trim %}
+      {% if '.' in svc %}
+        {% set ns.items = ns.items + [svc] %}
+      {% endif %}
+    {% endfor %}
+    {{ ns.items }}
+
+  in_quiet_hours: >-
+    {% if not in_quiet_enabled %}
+      {{ false }}
+    {% else %}
+      {% set cur = now().strftime('%H:%M:%S') %}
+      {% set s = in_quiet_start | string %}
+      {% set e = in_quiet_end | string %}
+      {% if s <= e %}
+        {{ s <= cur and cur < e }}
+      {% else %}
+        {{ cur >= s or cur < e }}
+      {% endif %}
+    {% endif %}
+
+  monitored_macs: >-
+    {% set sensors = [in_advisory_sensors] if in_advisory_sensors is string else (in_advisory_sensors or []) %}
+    {% set ns = namespace(macs=[]) %}
+    {% for eid in sensors %}
+      {% set sn = device_attr(eid, 'serial_number') %}
+      {% if sn %}
+        {% set ns.macs = ns.macs + [sn | string | upper] %}
+      {% endif %}
+    {% endfor %}
+    {{ ns.macs }}
+
+  rank_map:
+    ok: 0
+    charge_recommended: 1
+    charge_asap: 2
+    damage_risk: 3
+
+  min_rank: "{{ rank_map.get(in_min_level, 1) | int }}"
+
+actions:
+  - choose:
+      # ------------------------------------------------------------------
+      # Branch 1: Battery Advisory state transition
+      # ------------------------------------------------------------------
+      - conditions:
+          - condition: trigger
+            id: advisory
+          - condition: template
+            value_template: "{{ trigger.from_state is not none and trigger.to_state.state != trigger.from_state.state }}"
+        sequence:
+          - variables:
+              new_state: "{{ trigger.to_state.state }}"
+              old_state: "{{ trigger.from_state.state }}"
+              new_rank: "{{ rank_map.get(new_state, 0) | int }}"
+              old_rank: "{{ rank_map.get(old_state, 0) | int }}"
+              vehicle_name: >-
+                {{ device_attr(trigger.entity_id, 'name_by_user')
+                   or device_attr(trigger.entity_id, 'name')
+                   or trigger.to_state.name }}
+              vehicle_slug: "{{ vehicle_name | slugify }}"
+              notif_tag: "bm6_pro_adv_{{ vehicle_slug }}"
+              v25: "{{ state_attr(trigger.entity_id, 'compensated_voltage_25c') }}"
+              eta_charge: "{{ state_attr(trigger.entity_id, 'estimated_hours_to_charge') }}"
+              eta_damage: "{{ state_attr(trigger.entity_id, 'estimated_hours_to_damage') }}"
+              is_critical: "{{ new_state == 'damage_risk' }}"
+              is_high_priority: "{{ new_state in ['charge_asap', 'damage_risk'] }}"
+              alert_kind: "{{ 'resolved' if new_state == 'ok' else 'advisory' }}"
+              alert_level: "{{ new_state }}"
+              alert_title: >-
+                {% if new_state == 'damage_risk' %}
+                  🟣 {{ vehicle_name }}: Battery Damage Risk
+                {% elif new_state == 'charge_asap' %}
+                  🔴 {{ vehicle_name }}: Charge Battery ASAP
+                {% elif new_state == 'charge_recommended' %}
+                  🟡 {{ vehicle_name }}: Charge Recommended
+                {% else %}
+                  ✅ {{ vehicle_name }}: Battery OK
+                {% endif %}
+              alert_message: >-
+                {% set ns = namespace(parts=[]) %}
+                {% if v25 not in [none, '', 'None', 'unknown', 'unavailable'] %}
+                  {% set ns.parts = ns.parts + [v25 ~ ' V (@ 25°C)'] %}
+                {% endif %}
+                {% if new_state == 'damage_risk' %}
+                  {% set ns.parts = ns.parts + ['Critical low voltage — sulfation / deep discharge risk.'] %}
+                {% elif new_state == 'charge_asap' %}
+                  {% set ns.parts = ns.parts + ['Battery low — connect charger as soon as possible.'] %}
+                {% elif new_state == 'charge_recommended' %}
+                  {% set ns.parts = ns.parts + ['Battery approaching charge threshold.'] %}
+                {% else %}
+                  {% set ns.parts = ns.parts + ['Battery returned to healthy/charging state.'] %}
+                {% endif %}
+                {% if eta_damage not in [none, '', 'None'] and new_state != 'ok' %}
+                  {% set ns.parts = ns.parts + ['Est. critical in ~' ~ eta_damage ~ 'h.'] %}
+                {% elif eta_charge not in [none, '', 'None'] and new_state != 'ok' %}
+                  {% set ns.parts = ns.parts + ['Est. threshold in ~' ~ eta_charge ~ 'h.'] %}
+                {% endif %}
+                {{ ns.parts | join(' · ') }}
+
+          - choose:
+              # Case 1A: Returned to OK -> auto-clear active notifications
+              - conditions:
+                  - condition: template
+                    value_template: "{{ new_state == 'ok' and in_auto_clear }}"
+                sequence:
+                  - if:
+                      - condition: template
+                        value_template: "{{ in_use_persistent }}"
+                    then:
+                      - action: persistent_notification.dismiss
+                        data:
+                          notification_id: "{{ notif_tag }}"
+                  - repeat:
+                      for_each: "{{ notify_list }}"
+                      sequence:
+                        - if:
+                            - condition: template
+                              value_template: "{{ repeat.item.startswith('notify.mobile_app_') }}"
+                          then:
+                            - action: "{{ repeat.item }}"
+                              data:
+                                message: clear_notification
+                                data:
+                                  tag: "{{ notif_tag }}"
+                  - if:
+                      - condition: template
+                        value_template: "{{ (old_rank | int) >= (min_rank | int) }}"
+                    then: !input custom_actions
+
+              # Case 1B: Alert level meets minimum threshold (skip quiet hours unless Purple Damage Risk)
+              - conditions:
+                  - condition: template
+                    value_template: "{{ (new_rank | int) >= (min_rank | int) and (is_critical or not in_quiet_hours) }}"
+                sequence:
+                  - if:
+                      - condition: template
+                        value_template: "{{ in_use_persistent }}"
+                    then:
+                      - action: persistent_notification.create
+                        data:
+                          notification_id: "{{ notif_tag }}"
+                          title: "{{ alert_title }}"
+                          message: "{{ alert_message }}"
+                  - repeat:
+                      for_each: "{{ notify_list }}"
+                      sequence:
+                        - action: "{{ repeat.item }}"
+                          data:
+                            title: "{{ alert_title }}"
+                            message: "{{ alert_message }}"
+                            data:
+                              tag: "{{ notif_tag }}"
+                              group: bm6_pro
+                              clickAction: "{{ panel_url }}"
+                              url: "{{ panel_url }}"
+                              importance: "{{ 'high' if is_high_priority else 'default' }}"
+                              push:
+                                interruption-level: "{{ 'time-sensitive' if is_high_priority else 'active' }}"
+                  - if:
+                      - condition: template
+                        value_template: "{{ true }}"
+                    then: !input custom_actions
+
+      # ------------------------------------------------------------------
+      # Branch 2: Degraded / Low Cranking Event (bm6_pro_cranking_recorded)
+      # ------------------------------------------------------------------
+      - conditions:
+          - condition: trigger
+            id: cranking
+          - condition: template
+            value_template: "{{ in_crank_degraded and not in_quiet_hours }}"
+          - condition: template
+            value_template: >-
+              {% set ev_mac = (trigger.event.data.mac | default('', true)) | string | upper %}
+              {{ monitored_macs | length == 0 or ev_mac in monitored_macs }}
+          - condition: template
+            value_template: >-
+              {% set cs = trigger.event.data.computed_status | default(trigger.event.data.status, true) %}
+              {{ cs == 'degraded' or (in_crank_low and cs == 'low') }}
+        sequence:
+          - variables:
+              crank_status: "{{ trigger.event.data.computed_status | default(trigger.event.data.status, true) }}"
+              vehicle_name: "{{ trigger.event.data.vehicle_name | default(trigger.event.data.mac, true) }}"
+              vehicle_slug: "{{ vehicle_name | slugify }}"
+              notif_tag: "bm6_pro_crank_{{ vehicle_slug }}"
+              crank_v: "{{ trigger.event.data.cranking_voltage }}"
+              crank_ms: "{{ trigger.event.data.cranking_duration_ms }}"
+              crank_drop: "{{ trigger.event.data.voltage_drop }}"
+              alert_kind: cranking
+              alert_level: "{{ crank_status }}"
+              alert_title: >-
+                {% if crank_status == 'degraded' %}
+                  ⚠️ {{ vehicle_name }}: Degraded Cranking (Weak CCA)
+                {% else %}
+                  ⚠️ {{ vehicle_name }}: Low Cranking Voltage
+                {% endif %}
+              alert_message: >-
+                {% set drop_txt = ', drop -' ~ crank_drop ~ ' V' if crank_drop not in [none, '', 'None'] else '' %}
+                {% if crank_status == 'degraded' %}
+                  Min {{ crank_v }} V ({{ crank_ms }} ms{{ drop_txt }}). Weak cranking detected despite charged battery — inspect battery health (CCA).
+                {% else %}
+                  Min {{ crank_v }} V ({{ crank_ms }} ms{{ drop_txt }}). Starter voltage dropped below 9.6 V — check charge level and battery health.
+                {% endif %}
+
+          - if:
+              - condition: template
+                value_template: "{{ in_use_persistent }}"
+            then:
+              - action: persistent_notification.create
+                data:
+                  notification_id: "{{ notif_tag }}"
+                  title: "{{ alert_title }}"
+                  message: "{{ alert_message }}"
+          - repeat:
+              for_each: "{{ notify_list }}"
+              sequence:
+                - action: "{{ repeat.item }}"
+                  data:
+                    title: "{{ alert_title }}"
+                    message: "{{ alert_message }}"
+                    data:
+                      tag: "{{ notif_tag }}"
+                      group: bm6_pro
+                      clickAction: "{{ panel_url }}"
+                      url: "{{ panel_url }}"
+                      importance: high
+                      push:
+                        interruption-level: time-sensitive
+          - if:
+              - condition: template
+                value_template: "{{ true }}"
+            then: !input custom_actions
