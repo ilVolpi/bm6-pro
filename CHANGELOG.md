@@ -2,6 +2,15 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.7.1] - 2026-12-23 (Public `main` Pre-Release)
+### Added
+- **Official Multi-Vehicle Alert Blueprint (`blueprints/automation/bm6_pro_battery_alert.yaml`):** One-click importable Home Assistant Blueprint (badge added to `README.md`) covering all BM6 vehicles in a single automation:
+  - Configurable minimum severity (`Yellow` / `Red` / `Purple`) with startup and `unavailable` noise filtering.
+  - Native Home Assistant Persistent Notifications (default ON) + Mobile App Companion push notifications (`tag`, `group`, Android/iOS priority, tap-to-open `/bm6-pro`) with automatic `clear_notification` / dismissal on return to `OK`.
+  - Optional alerts for `degraded` CCA (and optionally `low`) cranking events matched to monitored vehicles.
+  - Overnight Quiet Hours (always bypassed by critical Purple `damage_risk` alerts) and `custom_actions` hook for Telegram, Pushover, Email, or TTS.
+- **Cranking Event Enrichment (`coordinator.py`):** Added `computed_status` (`normal` / `low` / `degraded`) to the `bm6_pro_cranking_recorded` event payload (100% backward-compatible).
+
 ## [0.7.0] - 2026-12-23 (First Public `main` Pre-Release)
 ### Added
 - **Built-In `BM6 Pro` Sidebar Panel (`frontend.py`, `frontend/bm6-pro-panel.js`):** Automatically registers a zero-dependency ES Module Home Assistant sidebar dashboard (`mdi:car-battery`, default ON, hideable per-user via HA's native sidebar customization, and auto-unregistered when the last vehicle is removed).

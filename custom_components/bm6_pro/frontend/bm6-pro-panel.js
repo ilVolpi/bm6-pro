@@ -263,7 +263,7 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.7.0";
+    this._version = "0.7.1";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};

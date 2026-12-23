@@ -6,7 +6,7 @@
 
 A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
 
-> **Pre-Release (`v0.7.0`):** This is the first public pre-release on `main`. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
+> **Pre-Release (`v0.7.1`):** Public pre-release on `main` including the built-in `BM6 Pro` sidebar dashboard and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 
@@ -34,6 +34,21 @@ When at least one BM6 sensor is configured, **BM6 Pro** automatically appears in
 - **Interactive 100 Hz Cranking Waveform:** Plots the captured starter voltage dip (`10 ms/sample`), highlights the minimum voltage, and lets you browse archived cranking events.
 
 *Tip:* To hide the sidebar entry for an individual user account, press and hold the Home Assistant sidebar header (or go to **Profile → Change the order and hide items from the sidebar**).
+
+---
+
+## Official Alert Blueprint (One-Click Import)
+
+Instead of creating manual automations for each vehicle, import the official **Multi-Vehicle Battery & Cranking Alert Blueprint** directly into Home Assistant:
+
+[![Open your Home Assistant instance and show the blueprint import dialog with a specific blueprint pre-filled.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FilVolpi%2Fbm6-pro%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fbm6_pro_battery_alert.yaml)
+
+**What it handles with a single automation:**
+- Monitors **all selected BM6 vehicles** via their `Battery Advisory` sensors (`Yellow` / `Red` / `Purple` configurable threshold), ignoring startup and proxy-offline `unavailable` noise.
+- **Auto-clears notifications** (both Home Assistant sidebar Persistent Notifications and Mobile App push notifications via `tag` / `clear_notification`) when a battery returns to `OK` or starts charging.
+- **Tap-to-open `/bm6-pro`:** Tapping a push notification on Android or iOS opens the built-in `BM6 Pro` sidebar panel directly.
+- **Degraded Cranking (Weak CCA) alerts:** Listens to `bm6_pro_cranking_recorded` for monitored vehicles and warns when starter cranking is weak despite a charged battery.
+- **Quiet Hours & Custom Actions:** Suppresses non-critical alerts overnight (Purple `Damage Risk` always bypasses quiet hours) and exposes `custom_actions` for Telegram, Pushover, Email, or TTS.
 
 ---
 

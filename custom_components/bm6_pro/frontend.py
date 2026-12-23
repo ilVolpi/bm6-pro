@@ -316,7 +316,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, and cranking data for all BM6 vehicles."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.0"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.1"))
     connection.send_result(
         msg["id"],
         {
@@ -444,7 +444,7 @@ async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
             frontend_url_path=PANEL_URL_PATH,
             sidebar_title=PANEL_TITLE,
             sidebar_icon=PANEL_ICON,
-            module_url=f"{STATIC_URL_PATH}/bm6-pro-panel.js?v={version}-r2",
+            module_url=f"{STATIC_URL_PATH}/bm6-pro-panel.js?v={version}",
             embed_iframe=False,
             require_admin=False,
         )

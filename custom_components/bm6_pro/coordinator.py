@@ -539,6 +539,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     "voltage_drop": cranking.voltage_drop,
                     "cranking_duration_ms": cranking.cranking_duration_ms,
                     "status": cranking.status,
+                    "computed_status": self.compute_cranking_status(),
                     "status_code": cranking.status_code,
                     "timestamp": cranking.timestamp.isoformat() if cranking.timestamp else None,
                     "timestamp_source": cranking.timestamp_source,
