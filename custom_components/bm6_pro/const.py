@@ -2,7 +2,7 @@
 
 DOMAIN = "bm6_pro"
 
-# Shared BLE semaphore key (shared with zoe_obd when max_concurrent_ble == 1)
+# Shared BLE semaphore key (shared with zoe_obd when serialized at 1 slot)
 SHARED_BLE_SEMAPHORE_KEY = "box_ble_shared_semaphore"
 
 # GATT Service & Characteristics
@@ -68,10 +68,43 @@ OFFLINE_MODE_HOLD = "hold_last"
 OFFLINE_MODE_UNAVAILABLE = "unavailable"
 DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
 
-# Flash history step (verified: 1 sample every 120 seconds)
+# Flash history step (verified: 1 sample every 120 seconds -> 30/hour, 720/day)
 HISTORY_STEP_SECONDS = 120
-HISTORY_MAX_RECORDS = 150
+HISTORY_PROBE_RECORDS = 10
+HISTORY_MANUAL_BUTTON_RECORDS = 80  # Fast (~0.4s) default for the UI Sync Now button
+HISTORY_FULL_RECORDS = 65535  # Verified full-buffer uint16 request (0xFFFF; firmware auto-clamps to flash capacity)
+HISTORY_RETURN_MAX_RECORDS = 65535  # Full incremental Away -> Home cap (firmware auto-clamps safely)
+HISTORY_PROTOCOL_MAX_RECORDS = 131072  # Diagnostic uint32 ceiling (512 KB / ~182 days) for protocol probing
+HISTORY_MAX_RECORDS = HISTORY_RETURN_MAX_RECORDS  # Backward-compatible alias
+HISTORY_MIN_GAP_SECONDS = 600  # Skip startup history dump on routine HA restarts (< 10 min gap)
+HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every received chunk
+HISTORY_MAX_TOTAL_TIMEOUT_S = 120.0  # Upper bound for full uint16 dumps even on weak RSSI
+HISTORY_MIN_SAMPLES_PER_HOUR = 20  # Require >= 20/30 samples to avoid partial-hour overwrites
+HISTORY_MAX_RETRIES = 2  # Retry failed/corrupted automatic backfill up to 2 times
 
-# Persistent cranking archive (stored outside Recorder in .storage/)
+# Confirmed cranking header_p3 time unit: 120 seconds (2 minutes) per tick
+CRANKING_P3_STEP_SECONDS = 120
+
+# Persistent cranking archive & presence state (stored outside Recorder in .storage/)
+# 1460 curves ~ 2.5 MB JSON (~2 years @ 2 starts/day, ~4 years @ 1 start/day)
 STORAGE_VERSION = 1
-CRANKING_ARCHIVE_MAX = 20
+CRANKING_ARCHIVE_MAX = 1460
+
+# Events & Services
+EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"
+SERVICE_GET_CRANKING_HISTORY = "get_cranking_history"
+SERVICE_SYNC_NOW = "sync_now"
+
+# Battery Health Advisory states
+ADVISORY_OK = "ok"
+ADVISORY_CHARGE_RECOMMENDED = "charge_recommended"
+ADVISORY_CHARGE_AND_RETEST = "charge_and_retest"
+ADVISORY_BATTERY_DEGRADED = "battery_degraded"
+ADVISORY_UNKNOWN = "unknown"
+ADVISORY_OPTIONS = [
+    ADVISORY_OK,
+    ADVISORY_CHARGE_RECOMMENDED,
+    ADVISORY_CHARGE_AND_RETEST,
+    ADVISORY_BATTERY_DEGRADED,
+    ADVISORY_UNKNOWN,
+]
