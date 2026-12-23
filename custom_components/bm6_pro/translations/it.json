@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Aggiungi sensore BM6 Pro",
-        "description": "Configura un sensore batteria BM6 con concorrenza BLE adattiva, presenza in box, cattura avviamenti, storico offline e protezione solfatazione.",
+        "description": "Configura un sensore batteria BM6 con concorrenza BLE seriale, presenza in box, cattura avviamenti, storico offline e stato salute batteria.",
         "data": {
           "mac": "Dispositivo BM6 (MAC Address)",
           "name": "Nome Veicolo",
@@ -48,6 +48,14 @@
       },
       "sulfation_risk": {
         "name": "Pericolo Solfatazione"
+      },
+      "charge_recommended": {
+        "name": "Ricarica Consigliata"
+      }
+    },
+    "button": {
+      "sync_now": {
+        "name": "Sincronizza Ora"
       }
     },
     "sensor": {
@@ -74,8 +82,32 @@
           "unknown": "Sconosciuto"
         }
       },
+      "battery_advisory": {
+        "name": "Avviso Batteria",
+        "state": {
+          "ok": "OK",
+          "charge_recommended": "Mettere in Carica",
+          "charge_and_retest": "Caricare e Rivalutare",
+          "battery_degraded": "Batteria Degradata",
+          "unknown": "Sconosciuto"
+        }
+      },
       "cranking_voltage": {
         "name": "Tensione Avviamento"
+      },
+      "cranking_duration": {
+        "name": "Durata Avviamento"
+      },
+      "cranking_status": {
+        "name": "Esito Avviamento",
+        "state": {
+          "normal": "Normale",
+          "low": "Basso",
+          "unknown": "Sconosciuto"
+        }
+      },
+      "cranking_timestamp": {
+        "name": "Ultimo Avviamento"
       },
       "rssi": {
         "name": "Segnale BLE (RSSI)"

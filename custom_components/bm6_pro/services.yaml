@@ -47,13 +47,13 @@ sync_now:
         boolean:
     history_records:
       name: History Records (120 s each)
-      description: Number of flash records to request when full_history is false (80 = 2h40m, 720 = 1d, 21600 = 30d, 65535 = uint16 max, up to 131072 for uint32 probe).
+      description: Number of flash records to request when full_history is false (80 = 2h40m, 720 = 1d, 21600 = 30d, 32767 = 45.5d, 65535 = 91d).
       required: false
       default: 80
       selector:
         number:
           min: 0
-          max: 131072
+          max: 65535
           mode: box
     import_to_recorder:
       name: Import to Recorder Statistics

@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Add BM6 Pro Battery Monitor",
-        "description": "Configure a BM6 BLE battery sensor with adaptive BLE concurrency, range presence, cranking capture, offline history backfill, and sulfation protection.",
+        "description": "Configure a BM6 BLE battery sensor with serialized BLE concurrency, range presence, cranking capture, offline history backfill, and battery health advisory.",
         "data": {
           "mac": "BM6 Device (MAC Address)",
           "name": "Vehicle Name",
@@ -48,6 +48,14 @@
       },
       "sulfation_risk": {
         "name": "Sulfation Risk"
+      },
+      "charge_recommended": {
+        "name": "Charge Recommended"
+      }
+    },
+    "button": {
+      "sync_now": {
+        "name": "Sync Now"
       }
     },
     "sensor": {
@@ -74,8 +82,32 @@
           "unknown": "Unknown"
         }
       },
+      "battery_advisory": {
+        "name": "Battery Advisory",
+        "state": {
+          "ok": "OK",
+          "charge_recommended": "Charge Recommended",
+          "charge_and_retest": "Charge & Retest",
+          "battery_degraded": "Battery Degraded",
+          "unknown": "Unknown"
+        }
+      },
       "cranking_voltage": {
         "name": "Cranking Voltage"
+      },
+      "cranking_duration": {
+        "name": "Cranking Duration"
+      },
+      "cranking_status": {
+        "name": "Cranking Status",
+        "state": {
+          "normal": "Normal",
+          "low": "Low",
+          "unknown": "Unknown"
+        }
+      },
+      "cranking_timestamp": {
+        "name": "Last Cranking"
       },
       "rssi": {
         "name": "BLE Signal (RSSI)"

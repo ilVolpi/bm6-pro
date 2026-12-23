@@ -37,17 +37,16 @@ HISTORY_MARKERS = ("00000001", "00010001")
 
 
 def _build_history_cmd(record_count: int) -> bytes:
-    """Build history dump request frame (bytes 5..8 big-endian; byte-identical to uint16 at 7..8 for <= 65535).
+    """Build history dump request frame (count at bytes 7..8, big-endian).
 
     Verified from HCI captures:
-      10 records    -> d1550500000000000a00000000000000
-      24 records    -> d1550500000000001800000000000000
-      80 records    -> d1550500000000005000000000000000
-      65535 records -> d1550500000000ffff00000000000000
-      70000 records -> d1550500000001117000000000000000 (diagnostic uint32 probe)
+      10 records -> d1550500000000000a00000000000000
+      24 records -> d1550500000000001800000000000000
+      80 records -> d1550500000000005000000000000000
+      89 records -> d1550500000000005900000000000000
     """
     count = max(1, min(record_count, HISTORY_PROTOCOL_MAX_RECORDS))
-    return b"\xd1\x55\x05\x00\x00" + count.to_bytes(4, "big") + b"\x00" * 7
+    return b"\xd1\x55\x05\x00\x00\x00\x00" + count.to_bytes(2, "big") + b"\x00" * 7
 
 
 @dataclass
@@ -155,7 +154,6 @@ class HistoryTransferStats:
 
     requested: int
     ack_count: int | None = None
-    ack_hex: str | None = None
     trailer_records: int | None = None
     chunks: int = 0
     payload_bytes: int = 0
@@ -179,7 +177,6 @@ class HistoryTransferStats:
         return {
             "requested": self.requested,
             "ack_count": self.ack_count,
-            "ack_hex": self.ack_hex,
             "trailer_records": self.trailer_records,
             "chunks": self.chunks,
             "payload_bytes": self.payload_bytes,
@@ -399,8 +396,18 @@ def _parse_history_hex(
     if ff_run_pos != -1 and ff_run_pos % 8 == 0:
         first_ff_record = ff_run_pos // 8
 
-    wrap_detected_at = _detect_ring_wrap(payload[:usable_len])
     parse_limit_len = usable_len
+    if (
+        trailer_declared_bytes is not None
+        and trailer_declared_bytes >= 13
+        and (trailer_declared_bytes - 9) % 4 == 0
+    ):
+        trailer_payload_bytes = trailer_declared_bytes - 9
+        if trailer_payload_bytes <= raw_payload_bytes:
+            # Exclude 160-byte BLE chunk padding past the firmware-declared payload end
+            parse_limit_len = min(parse_limit_len, trailer_payload_bytes * 2)
+
+    wrap_detected_at = _detect_ring_wrap(payload[:parse_limit_len])
     if wrap_detected_at is not None:
         parse_limit_len = min(parse_limit_len, wrap_detected_at * 8)
 
@@ -520,7 +527,6 @@ async def async_poll_bm6(
     waiting_history = False
     history_ack_seen = False
     history_ack_count: int | None = None
-    history_ack_hex: str | None = None
     collecting_history = False
     crank_hex_parts: list[str] = []
     collecting_crank = False
@@ -528,7 +534,7 @@ async def async_poll_bm6(
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
         nonlocal device_flag, info_hex, ping_hex, mode_hex
-        nonlocal history_ack_seen, history_ack_count, history_ack_hex, collecting_history
+        nonlocal history_ack_seen, history_ack_count, collecting_history
         nonlocal collecting_crank, live_packet
         plain = _decrypt_blocks(data)
         hex_str = plain.hex()
@@ -572,7 +578,6 @@ async def async_poll_bm6(
             mode_event.set()
         elif waiting_history and hex_str.startswith("d15505"):
             history_ack_seen = True
-            history_ack_hex = hex_str
             if len(plain) >= 5:
                 history_ack_count = int.from_bytes(plain[3:5], "big")
             collecting_history = True
@@ -615,15 +620,14 @@ async def async_poll_bm6(
         count: int,
         inactivity_s: float = HISTORY_INACTIVITY_TIMEOUT_S,
         max_total_s: float = HISTORY_MAX_TOTAL_TIMEOUT_S,
-    ) -> tuple[list[str], int | None, str | None, bool, int]:
+    ) -> tuple[list[str], int | None, bool, int]:
         """Request `count` flash records using an inter-packet inactivity watchdog."""
-        nonlocal waiting_history, history_ack_seen, history_ack_count, history_ack_hex, collecting_history
+        nonlocal waiting_history, history_ack_seen, history_ack_count, collecting_history
         history_hex_parts.clear()
         history_event.clear()
         history_chunk_event.clear()
         history_ack_seen = False
         history_ack_count = None
-        history_ack_hex = None
         collecting_history = False
         waiting_history = True
         cmd_hist = _build_history_cmd(count)
@@ -647,7 +651,7 @@ async def async_poll_bm6(
                 )
                 history_chunk_event.clear()
             elapsed_ms = round((time.monotonic() - t_start) * 1000)
-            return list(history_hex_parts), history_ack_count, history_ack_hex, True, elapsed_ms
+            return list(history_hex_parts), history_ack_count, True, elapsed_ms
         except (asyncio.TimeoutError, TimeoutError):
             elapsed_ms = round((time.monotonic() - t_start) * 1000)
             _LOGGER.debug(
@@ -659,7 +663,7 @@ async def async_poll_bm6(
                 history_ack_count,
                 len(history_hex_parts),
             )
-            return list(history_hex_parts), history_ack_count, history_ack_hex, False, elapsed_ms
+            return list(history_hex_parts), history_ack_count, False, elapsed_ms
         finally:
             waiting_history = False
             collecting_history = False
@@ -718,7 +722,7 @@ async def async_poll_bm6(
             await asyncio.sleep(0.08)
             target_count = max(1, min(history_records, HISTORY_PROTOCOL_MAX_RECORDS))
             probe_count = min(HISTORY_PROBE_RECORDS, target_count)
-            raw_parts, ack_cnt, ack_hex, complete, elapsed_ms = await _fetch_history_once(
+            raw_parts, ack_cnt, complete, elapsed_ms = await _fetch_history_once(
                 client,
                 probe_count,
                 inactivity_s=HISTORY_INACTIVITY_TIMEOUT_S,
@@ -727,7 +731,7 @@ async def async_poll_bm6(
             final_requested = probe_count
             if complete and raw_parts and target_count > probe_count:
                 await asyncio.sleep(0.08)
-                ext_parts, ext_ack, ext_ack_hex, ext_complete, ext_ms = await _fetch_history_once(
+                ext_parts, ext_ack, ext_complete, ext_ms = await _fetch_history_once(
                     client,
                     target_count,
                     inactivity_s=HISTORY_INACTIVITY_TIMEOUT_S,
@@ -736,7 +740,6 @@ async def async_poll_bm6(
                 if ext_parts or ext_ack is not None:
                     raw_parts = ext_parts
                     ack_cnt = ext_ack
-                    ack_hex = ext_ack_hex
                     complete = ext_complete
                     elapsed_ms = ext_ms
                     final_requested = target_count
@@ -744,7 +747,6 @@ async def async_poll_bm6(
                     # Target request got no response at all: report failure accurately without hiding it
                     final_requested = target_count
                     ack_cnt = ext_ack
-                    ack_hex = ext_ack_hex
                     complete = False
                     elapsed_ms = ext_ms
                     raw_parts = []
@@ -758,32 +760,28 @@ async def async_poll_bm6(
                 )
                 payload_bytes = int(pmeta["payload_bytes"] or 0)
                 trailer_bytes = pmeta["trailer_declared_bytes"]
-                trailer_payload_bytes = (
-                    trailer_bytes - 9
-                    if (trailer_bytes is not None and trailer_bytes >= 9)
-                    else None
+                trailer_payload = (
+                    (trailer_bytes - 9) if trailer_bytes is not None else -1
                 )
                 trailer_records = (
-                    trailer_payload_bytes // 4
-                    if (trailer_payload_bytes is not None and trailer_payload_bytes % 4 == 0)
+                    (trailer_payload // 4)
+                    if (trailer_payload >= 4 and trailer_payload % 4 == 0)
                     else None
                 )
-                # Firmware writes exact transmitted bytes (+9) into fffefe trailer and pads final
-                # BLE notification to a 160-byte boundary (0..156 B pad). On saturated circular
-                # flash, ack_count reports ring capacity while actual transfer stops at the oldest
-                # non-erased sector. Checking 0 <= (payload_bytes - trailer_payload_bytes) < 160
-                # catches any single dropped or duplicated 160B notification without false negatives.
+                # Validate received payload against the BM6 firmware's own fffefe trailer count.
+                # At full circular flash, BM6 ACKs max capacity (e.g. 51792) while transmitting up
+                # to the oldest intact NOR sector (~50251) and writing that exact byte count + 9
+                # into fffefe. Requiring 0 <= (payload_bytes - trailer_payload) < 160 allows valid
+                # 160-byte BLE chunk padding (0..156 B) while catching any dropped/duplicated chunk.
                 integrity_ok = (
                     complete
-                    and trailer_payload_bytes is not None
-                    and trailer_payload_bytes >= 4
-                    and trailer_payload_bytes % 4 == 0
-                    and 0 <= (payload_bytes - trailer_payload_bytes) < 160
+                    and trailer_records is not None
+                    and (ack_cnt is None or ack_cnt <= 0 or trailer_records <= ack_cnt)
+                    and 0 <= (payload_bytes - trailer_payload) < 160
                 )
                 history_stats = HistoryTransferStats(
                     requested=final_requested,
                     ack_count=ack_cnt,
-                    ack_hex=ack_hex,
                     trailer_records=trailer_records,
                     chunks=len(raw_parts),
                     payload_bytes=payload_bytes,
@@ -803,11 +801,10 @@ async def async_poll_bm6(
                     newest_timestamp=history_samples[-1].timestamp.isoformat() if history_samples else None,
                 )
                 _LOGGER.info(
-                    "[%s] d15505 requested=%d ack=%s ack_hex=%s trailer_recs=%s parsed=%d chunks=%d bytes=%d trailer=%s/%d zeros=%d ff=%d first_ff=%s wrap_at=%s complete=%s integrity_ok=%s elapsed=%dms",
+                    "[%s] d15505 requested=%d ack=%s trailer_recs=%s parsed=%d chunks=%d bytes=%d trailer=%s/%d zeros=%d ff=%d first_ff=%s wrap_at=%s complete=%s integrity_ok=%s elapsed=%dms",
                     ble_device.address,
                     history_stats.requested,
                     history_stats.ack_count,
-                    history_stats.ack_hex,
                     history_stats.trailer_records,
                     history_stats.parsed_samples,
                     history_stats.chunks,
@@ -826,7 +823,6 @@ async def async_poll_bm6(
                 history_stats = HistoryTransferStats(
                     requested=final_requested,
                     ack_count=ack_cnt,
-                    ack_hex=ack_hex,
                     expected_declared_bytes=expected_declared,
                     elapsed_ms=elapsed_ms,
                     complete=False,

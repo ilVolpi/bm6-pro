@@ -72,9 +72,8 @@ DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
 HISTORY_STEP_SECONDS = 120
 HISTORY_PROBE_RECORDS = 10
 HISTORY_MANUAL_BUTTON_RECORDS = 80  # Fast (~0.4s) default for the UI Sync Now button
-HISTORY_FULL_RECORDS = 65535  # Verified full-buffer uint16 request (0xFFFF; firmware auto-clamps to flash capacity)
-HISTORY_RETURN_MAX_RECORDS = 65535  # Full incremental Away -> Home cap (firmware auto-clamps safely)
-HISTORY_PROTOCOL_MAX_RECORDS = 131072  # Diagnostic uint32 ceiling (512 KB / ~182 days) for protocol probing
+HISTORY_RETURN_MAX_RECORDS = 65535  # Full uint16 cap (~91 days); firmware auto-clamps to actual flash content
+HISTORY_PROTOCOL_MAX_RECORDS = 65535  # Full uint16 protocol ceiling (0xFFFF = ~91.02 days)
 HISTORY_MAX_RECORDS = HISTORY_RETURN_MAX_RECORDS  # Backward-compatible alias
 HISTORY_MIN_GAP_SECONDS = 600  # Skip startup history dump on routine HA restarts (< 10 min gap)
 HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every received chunk
@@ -89,6 +88,7 @@ CRANKING_P3_STEP_SECONDS = 120
 # 1460 curves ~ 2.5 MB JSON (~2 years @ 2 starts/day, ~4 years @ 1 start/day)
 STORAGE_VERSION = 1
 CRANKING_ARCHIVE_MAX = 1460
+PRESENCE_PERSIST_INTERVAL_S = 1800  # Periodic checkpoint every 30 min (plus immediate save on HA stop)
 
 # Events & Services
 EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"
