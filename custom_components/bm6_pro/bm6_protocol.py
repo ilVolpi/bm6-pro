@@ -507,8 +507,10 @@ async def async_poll_bm6(
     cranking_post_ack_timeout: float = 0.4,
     history_records: int = 0,
     timeout: float = 10.0,
+    device_label: str | None = None,
 ) -> BM6Telemetry:
     """Execute a complete GATT polling session with a BM6 sensor."""
+    label = device_label or ble_device.address
     info_event = asyncio.Event()
     ping_event = asyncio.Event()
     mode_event = asyncio.Event()
@@ -556,7 +558,7 @@ async def async_poll_bm6(
             ):
                 _LOGGER.debug(
                     "[%s] d15505-rx chunk=%d raw_len=%d mod16=%d collecting=%s head=%s tail=%s",
-                    ble_device.address,
+                    label,
                     chunk_no,
                     len(data),
                     len(data) % 16,
@@ -610,7 +612,7 @@ async def async_poll_bm6(
             live_packet = plain
             live_event.set()
         elif hex_str.startswith("d155"):
-            _LOGGER.debug("[%s] Unhandled BM6 frame: %s", ble_device.address, hex_str)
+            _LOGGER.debug("[%s] Unhandled BM6 frame: %s", label, hex_str)
 
     async def _send(client: BleakClientWithServiceCache, cmd: bytes) -> None:
         await client.write_gatt_char(UUID_CHAR_WRITE, _encrypt_block(cmd), response=False)
@@ -635,7 +637,7 @@ async def async_poll_bm6(
         deadline = t_start + max_total_s
         _LOGGER.debug(
             "[%s] d15505-tx count=%d hex=%s",
-            ble_device.address,
+            label,
             count,
             cmd_hist.hex(),
         )
@@ -656,7 +658,7 @@ async def async_poll_bm6(
             elapsed_ms = round((time.monotonic() - t_start) * 1000)
             _LOGGER.debug(
                 "[%s] Timeout reading flash history count=%d after %dms (ack=%s ack_count=%s chunks=%d)",
-                ble_device.address,
+                label,
                 count,
                 elapsed_ms,
                 history_ack_seen,
@@ -679,7 +681,7 @@ async def async_poll_bm6(
         await client.start_notify(UUID_CHAR_NOTIFY, _on_notify)
         _LOGGER.debug(
             "[%s] Connected mtu_size=%s",
-            ble_device.address,
+            label,
             getattr(client, "mtu_size", "n/a"),
         )
         await asyncio.sleep(0.08)
@@ -689,7 +691,7 @@ async def async_poll_bm6(
         await asyncio.wait_for(info_event.wait(), timeout=2.5)
         _LOGGER.debug(
             "[%s] d15501 raw=%s device_flag=0x%02x",
-            ble_device.address,
+            label,
             info_hex,
             device_flag,
         )
@@ -700,7 +702,7 @@ async def async_poll_bm6(
         await _send(client, CMD_PING)
         await asyncio.wait_for(ping_event.wait(), timeout=2.5)
         if history_records > 0:
-            _LOGGER.debug("[%s] d15502 raw=%s", ble_device.address, ping_hex)
+            _LOGGER.debug("[%s] d15502 raw=%s", label, ping_hex)
             await asyncio.sleep(0.08)
 
         # 3. Mode ack (verified same sequence as official app: d15508 before d15505/d15503)
@@ -709,10 +711,10 @@ async def async_poll_bm6(
         try:
             await asyncio.wait_for(mode_event.wait(), timeout=1.5)
             if history_records > 0:
-                _LOGGER.debug("[%s] d15508 raw=%s", ble_device.address, mode_hex)
+                _LOGGER.debug("[%s] d15508 raw=%s", label, mode_hex)
         except (asyncio.TimeoutError, TimeoutError):
             if history_records > 0:
-                _LOGGER.debug("[%s] d15508 timeout (no reply)", ble_device.address)
+                _LOGGER.debug("[%s] d15508 timeout (no reply)", label)
 
         # 4. Offline flash history (probe 10 -> target count, with inter-packet watchdog & integrity check)
         history_samples: list[HistorySample] = []
@@ -800,9 +802,9 @@ async def async_poll_bm6(
                     oldest_timestamp=history_samples[0].timestamp.isoformat() if history_samples else None,
                     newest_timestamp=history_samples[-1].timestamp.isoformat() if history_samples else None,
                 )
-                _LOGGER.info(
+                _LOGGER.debug(
                     "[%s] d15505 requested=%d ack=%s trailer_recs=%s parsed=%d chunks=%d bytes=%d trailer=%s/%d zeros=%d ff=%d first_ff=%s wrap_at=%s complete=%s integrity_ok=%s elapsed=%dms",
-                    ble_device.address,
+                    label,
                     history_stats.requested,
                     history_stats.ack_count,
                     history_stats.trailer_records,
@@ -834,7 +836,7 @@ async def async_poll_bm6(
         if fetch_cranking:
             _LOGGER.debug(
                 "[%s] Requesting d15503 (device_flag=0x%02x, post_ack=%.2fs)",
-                ble_device.address,
+                label,
                 device_flag,
                 cranking_post_ack_timeout,
             )
@@ -853,7 +855,7 @@ async def async_poll_bm6(
                 except (asyncio.TimeoutError, TimeoutError):
                     _LOGGER.debug(
                         "[%s] d15503: no stored cranking curve after ACK (ack=%s)",
-                        ble_device.address,
+                        label,
                         crank_ack_event.is_set(),
                     )
 
@@ -868,7 +870,7 @@ async def async_poll_bm6(
                             )
                 except (asyncio.TimeoutError, TimeoutError):
                     collecting_crank = False
-                    _LOGGER.debug("[%s] Timeout waiting for cranking fffefe", ble_device.address)
+                    _LOGGER.debug("[%s] Timeout waiting for cranking fffefe", label)
 
         # 6. Live telemetry (also handle a spontaneous live cranking push if engine starts mid-poll)
         await _send(client, CMD_LIVE)
@@ -901,7 +903,7 @@ async def async_poll_bm6(
 
         _LOGGER.debug(
             "[%s] d15507 raw=%s V=%.2f SoC=%d%% T=%dC chg_flag=0x%02x dev_flag=0x%02x",
-            ble_device.address,
+            label,
             live_packet.hex(),
             voltage,
             soc,

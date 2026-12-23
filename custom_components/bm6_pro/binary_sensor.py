@@ -10,7 +10,6 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -46,12 +45,7 @@ class BM6InBoxBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySensorEnt
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.mac}_in_box"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
+        self._attr_device_info = coordinator.device_info
 
     @property
     def available(self) -> bool:
@@ -83,12 +77,7 @@ class BM6SulfationBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySenso
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.mac}_sulfation_risk"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
+        self._attr_device_info = coordinator.device_info
 
     @property
     def available(self) -> bool:
@@ -118,12 +107,7 @@ class BM6ChargeRecommendedBinarySensor(CoordinatorEntity[BM6ProCoordinator], Bin
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.mac}_charge_recommended"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
+        self._attr_device_info = coordinator.device_info
 
     @property
     def available(self) -> bool:

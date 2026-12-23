@@ -6,10 +6,16 @@
       "local_name": "BM6*"
     }
   ],
+  "categories": [
+    "energy.meters_monitoring"
+  ],
   "codeowners": [
     "@ilVolpi"
   ],
   "config_flow": true,
+  "connectivity": [
+    "bluetooth"
+  ],
   "dependencies": [
     "bluetooth_adapters",
     "recorder"
@@ -20,5 +26,5 @@
   "requirements": [
     "bleak-retry-connector>=3.4.0"
   ],
-  "version": "0.4.9"
+  "version": "0.5.0"
 }

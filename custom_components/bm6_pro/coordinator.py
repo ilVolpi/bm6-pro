@@ -13,12 +13,16 @@ import time
 from typing import Any
 
 from homeassistant.components import bluetooth
+from homeassistant.components.recorder import get_instance as get_recorder_instance
 from homeassistant.components.recorder.models import (
     StatisticData,
     StatisticMeanType,
     StatisticMetaData,
 )
-from homeassistant.components.recorder.statistics import async_import_statistics
+from homeassistant.components.recorder.statistics import (
+    async_import_statistics,
+    statistics_during_period,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     EVENT_HOMEASSISTANT_STOP,
@@ -27,7 +31,8 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -120,6 +125,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.entry = entry
         self.mac: str = entry.data[CONF_MAC].upper()
         self.vehicle_name: str = entry.data[CONF_NAME]
+        self.log_label: str = f"{self.vehicle_name} ({self.mac})"
 
         opts = entry.options
         data = entry.data
@@ -175,11 +181,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.last_history_count: int = 0
         self.last_history_stats: HistoryTransferStats | None = None
         self.last_imported_hours: int = 0
+        self.last_skipped_existing_hours: int = 0
         self.consecutive_errors: int = 0
         self._first_poll_done: bool = False
         self._pending_history_records: int = 0
         self._pending_history_force: bool = False
         self._pending_history_import: bool = True
+        self._pending_history_overwrite: bool = False
         self._pending_history_window_start: datetime | None = None
         self._pending_history_is_auto: bool = False
         self._pending_history_seq: int = 0
@@ -187,6 +195,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._history_retry_count: int = 0
         self._pending_cranking_check: bool = True
         self._manual_sync_lock = asyncio.Lock()
+        self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
+        self._active_manual_sync_spec: tuple[int, bool, bool] | None = None
         self._poll_done_event = asyncio.Event()
         self._poll_done_event.set()
         self._last_persisted_monotonic: float | None = None
@@ -235,6 +245,18 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._on_ha_stop,
         )
 
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return shared Home Assistant DeviceInfo exposing Bluetooth MAC & serial number."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.mac)},
+            connections={(dr.CONNECTION_BLUETOOTH, self.mac)},
+            name=self.vehicle_name,
+            manufacturer="BM6 Pro (@ilVolpi)",
+            model="Battery Monitor BM6",
+            serial_number=self.mac,
+        )
+
     def _check_scanner_online(self) -> bool:
         """Check whether the BLE proxy/scanner serving this BM6 is currently online."""
         try:
@@ -251,7 +273,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     if self.last_scanner_source not in active_sources:
                         return False
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("%s: scanner online check error: %s", self.vehicle_name, err)
+            _LOGGER.debug("%s: scanner online check error: %s", self.log_label, err)
         return True
 
     def _build_storage_payload(self) -> dict[str, Any]:
@@ -280,7 +302,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         try:
             stored = await self._store.async_load()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("%s: failed loading bm6 store: %s", self.vehicle_name, err)
+            _LOGGER.debug("%s: failed loading bm6 store: %s", self.log_label, err)
             return
         if not isinstance(stored, dict):
             return
@@ -320,7 +342,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             await self._store.async_save(self._build_storage_payload())
             self._last_persisted_monotonic = time.monotonic()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("%s: failed saving bm6 store: %s", self.vehicle_name, err)
+            _LOGGER.debug("%s: failed saving bm6 store: %s", self.log_label, err)
 
     async def _async_save_cranking(self, cranking: CrankingData) -> bool:
         """Persist latest cranking event, rolling archive, HA event and WWW JSON export.
@@ -344,7 +366,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             await self._store.async_save(payload)
             self._last_persisted_monotonic = time.monotonic()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("%s: failed saving cranking store: %s", self.vehicle_name, err)
+            _LOGGER.debug("%s: failed saving cranking store: %s", self.log_label, err)
 
         if not is_duplicate:
             self.hass.bus.async_fire(
@@ -372,7 +394,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 )
                 await self.hass.async_add_executor_job(_write_json_atomic, export_path, payload)
             except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("%s: www cranking export skipped: %s", self.vehicle_name, err)
+                _LOGGER.debug("%s: www cranking export skipped: %s", self.log_label, err)
 
         return not is_duplicate
 
@@ -408,6 +430,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             )
                             self._pending_history_force = False
                             self._pending_history_import = True
+                            self._pending_history_overwrite = False
                             self._pending_history_window_start = gap_start
                             self._pending_history_is_auto = True
                             self._history_retry_count = 0
@@ -437,77 +460,122 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         history_records: int | None = None,
         import_to_recorder: bool = True,
         full_history: bool = False,
+        overwrite_existing: bool = False,
     ) -> dict[str, Any]:
         """Force an immediate poll via the shared BLE semaphore and return diagnostic results.
 
-        Serialized via _manual_sync_lock and a generation sequence token so a manual sync
-        cannot be silently swallowed or clobbered by an already in-flight background poll,
-        and uses async_refresh() to bypass the 10-second HA coordinator debouncer.
+        Coalesces duplicate presses (e.g. repeated UI Sync Now button clicks while waiting on
+        the BLE semaphore) so identical requests share the in-flight run instead of stacking.
+        Stronger requests (higher record count, import or overwrite upgrade) run sequentially
+        via _manual_sync_lock and bypass the 10-second HA coordinator debouncer via async_refresh().
         """
-        async with self._manual_sync_lock:
-            await self._async_load_storage()
-            self._pending_cranking_check = True
-            self._pending_history_window_start = None
-            self._pending_history_is_auto = False
-            self._history_retry_count = 0
-            self.last_history_stats = None
-            self.last_imported_hours = 0
+        if full_history:
+            req_records = HISTORY_PROTOCOL_MAX_RECORDS
+            req_force = True
+            req_import = bool(import_to_recorder)
+        elif history_records is not None:
+            req_records = max(0, min(int(history_records), HISTORY_PROTOCOL_MAX_RECORDS))
+            req_force = req_records > 0
+            req_import = bool(import_to_recorder)
+        elif self.history_sync_enabled:
+            req_records = HISTORY_MANUAL_BUTTON_RECORDS
+            req_force = False
+            req_import = bool(import_to_recorder)
+        else:
+            req_records = 0
+            req_force = False
+            req_import = False
+        req_overwrite = bool(overwrite_existing) and req_import
 
-            if full_history:
-                self._pending_history_records = HISTORY_PROTOCOL_MAX_RECORDS
-                self._pending_history_force = True
-                self._pending_history_import = bool(import_to_recorder)
-            elif history_records is not None:
-                clamped = max(0, min(int(history_records), HISTORY_PROTOCOL_MAX_RECORDS))
-                self._pending_history_records = clamped
-                self._pending_history_force = clamped > 0
-                self._pending_history_import = bool(import_to_recorder)
-            elif self.history_sync_enabled:
-                self._pending_history_records = HISTORY_MANUAL_BUTTON_RECORDS
-                self._pending_history_force = False
-                self._pending_history_import = bool(import_to_recorder)
-            else:
-                self._pending_history_records = 0
-                self._pending_history_force = False
-                self._pending_history_import = False
+        # Coalesce duplicate clicks if an equal-or-stronger manual sync is already in flight
+        if (
+            self._active_manual_sync_task is not None
+            and not self._active_manual_sync_task.done()
+            and self._active_manual_sync_spec is not None
+        ):
+            act_rec, act_imp, act_ovw = self._active_manual_sync_spec
+            if (
+                act_rec >= req_records
+                and (act_imp or not req_import)
+                and (act_ovw or not req_overwrite)
+            ):
+                _LOGGER.debug(
+                    "%s: coalescing duplicate manual Sync Now (active history=%d >= requested=%d)",
+                    self.log_label,
+                    act_rec,
+                    req_records,
+                )
+                return await asyncio.shield(self._active_manual_sync_task)
 
-            self._pending_history_seq += 1
-            target_seq = self._pending_history_seq
+        async def _execute_manual_sync() -> dict[str, Any]:
+            async with self._manual_sync_lock:
+                await self._async_load_storage()
+                self._pending_cranking_check = True
+                self._pending_history_window_start = None
+                self._pending_history_is_auto = False
+                self._history_retry_count = 0
+                self.last_history_stats = None
+                self.last_imported_hours = 0
+                self.last_skipped_existing_hours = 0
 
-            _LOGGER.info(
-                "%s (%s): manual Sync Now requested (history=%d, import_to_recorder=%s, cranking_check=True)",
-                self.vehicle_name,
-                self.mac,
-                self._pending_history_records,
-                self._pending_history_import,
-            )
+                self._pending_history_records = req_records
+                self._pending_history_force = req_force
+                self._pending_history_import = req_import
+                self._pending_history_overwrite = req_overwrite
 
-            # If a poll is already in flight, wait for it to finish:
-            # - if it had not acquired the BLE semaphore yet, it will pick up target_seq directly
-            # - if it was already talking over BLE, it will preserve target_seq for the refresh below
-            if not self._poll_done_event.is_set():
-                await self._poll_done_event.wait()
+                self._pending_history_seq += 1
+                target_seq = self._pending_history_seq
 
-            if self._last_completed_history_seq < target_seq:
-                await self.async_refresh()
+                _LOGGER.info(
+                    "%s: manual Sync Now requested (history=%d, import=%s, overwrite=%s)",
+                    self.log_label,
+                    req_records,
+                    req_import,
+                    req_overwrite,
+                )
 
-            t = self.last_valid_telemetry
-            c = self.last_cranking
-            return {
-                "vehicle_name": self.vehicle_name,
-                "mac": self.mac,
-                "in_box": self.is_in_box,
-                "scanner_online": self.scanner_online,
-                "rssi": self.rssi,
-                "voltage": t.voltage if t else None,
-                "soc": self.get_effective_soc(),
-                "temperature": t.temperature if t else None,
-                "state": self.compute_battery_state(),
-                "last_cranking_voltage": c.cranking_voltage if c else None,
-                "last_cranking_timestamp": c.timestamp.isoformat() if (c and c.timestamp) else None,
-                "history_stats": self.last_history_stats.to_dict() if self.last_history_stats else None,
-                "imported_hours": self.last_imported_hours,
-            }
+                # If a poll is already in flight, wait for it to finish:
+                # - if it had not acquired the BLE semaphore yet, it will pick up target_seq directly
+                # - if it was already talking over BLE, it will preserve target_seq for async_refresh()
+                if not self._poll_done_event.is_set():
+                    await self._poll_done_event.wait()
+
+                if self._last_completed_history_seq < target_seq:
+                    await self.async_refresh()
+
+                t = self.last_valid_telemetry
+                c = self.last_cranking
+                return {
+                    "vehicle_name": self.vehicle_name,
+                    "mac": self.mac,
+                    "in_box": self.is_in_box,
+                    "scanner_online": self.scanner_online,
+                    "rssi": self.rssi,
+                    "voltage": t.voltage if t else None,
+                    "soc": self.get_effective_soc(),
+                    "temperature": t.temperature if t else None,
+                    "state": self.compute_battery_state(),
+                    "last_cranking_voltage": c.cranking_voltage if c else None,
+                    "last_cranking_timestamp": (
+                        c.timestamp.isoformat() if (c and c.timestamp) else None
+                    ),
+                    "history_stats": (
+                        self.last_history_stats.to_dict() if self.last_history_stats else None
+                    ),
+                    "imported_hours": self.last_imported_hours,
+                    "skipped_existing_hours": self.last_skipped_existing_hours,
+                    "overwrite_existing": req_overwrite,
+                }
+
+        task = asyncio.create_task(_execute_manual_sync())
+        self._active_manual_sync_task = task
+        self._active_manual_sync_spec = (req_records, req_import, req_overwrite)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if self._active_manual_sync_task is task:
+                self._active_manual_sync_task = None
+                self._active_manual_sync_spec = None
 
     def _mark_returned(self, now: datetime, trigger_refresh: bool = True) -> None:
         """Centralize Away -> Home transition so history and cranking are always scheduled."""
@@ -516,6 +584,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._pending_cranking_check = True
         self._pending_history_force = False
         self._pending_history_import = True
+        self._pending_history_overwrite = False
         self._pending_history_is_auto = True
         self._history_retry_count = 0
 
@@ -696,7 +765,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._mark_returned(now, trigger_refresh=False)
 
         if not self.is_in_box:
-            _LOGGER.debug("%s is away: skipping GATT poll", self.vehicle_name)
+            _LOGGER.debug("%s is away: skipping GATT poll", self.log_label)
             return self.last_valid_telemetry
 
         if ble_device is None:
@@ -717,6 +786,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     else 0
                 )
                 should_import_history = self._pending_history_import
+                should_overwrite_history = self._pending_history_overwrite
                 history_window_start = self._pending_history_window_start
                 is_auto_backfill = self._pending_history_is_auto
 
@@ -745,6 +815,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         fetch_cranking=True,
                         cranking_post_ack_timeout=post_ack_wait,
                         history_records=records_to_fetch,
+                        device_label=self.log_label,
                     )
                 except Exception as err:  # noqa: BLE001
                     self.consecutive_errors += 1
@@ -797,13 +868,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             if records_to_fetch > 0 and not history_ok:
                 # Never import incomplete or dropped-packet dumps into Recorder (timestamps would shift)
                 self.last_imported_hours = 0
+                self.last_skipped_existing_hours = 0
                 if pending_unchanged:
                     if is_auto_backfill and self._history_retry_count < HISTORY_MAX_RETRIES:
                         self._history_retry_count += 1
                         _LOGGER.warning(
-                            "%s (%s): flash history integrity failed (complete=%s, chunks=%s) — scheduling retry %d/%d on next poll",
-                            self.vehicle_name,
-                            self.mac,
+                            "%s: flash history integrity failed (complete=%s, chunks=%s) — scheduling retry %d/%d on next poll",
+                            self.log_label,
                             telemetry.history_stats.complete if telemetry.history_stats else False,
                             telemetry.history_stats.chunks if telemetry.history_stats else 0,
                             self._history_retry_count,
@@ -811,13 +882,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         )
                     else:
                         _LOGGER.warning(
-                            "%s (%s): flash history integrity failed — skipping Recorder import",
-                            self.vehicle_name,
-                            self.mac,
+                            "%s: flash history integrity failed — skipping Recorder import",
+                            self.log_label,
                         )
                         self._pending_history_records = 0
                         self._pending_history_force = False
                         self._pending_history_import = True
+                        self._pending_history_overwrite = False
                         self._pending_history_window_start = None
                         self._pending_history_is_auto = False
                         self._history_retry_count = 0
@@ -826,6 +897,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     self._pending_history_records = 0
                     self._pending_history_force = False
                     self._pending_history_import = True
+                    self._pending_history_overwrite = False
                     self._pending_history_window_start = None
                     self._pending_history_is_auto = False
                     self._history_retry_count = 0
@@ -835,20 +907,37 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     self.last_history_count = len(telemetry.history)
                     if should_import_history:
                         try:
-                            self.last_imported_hours = self._import_history_to_recorder(
+                            imported, skipped = await self._async_import_history_to_recorder(
                                 telemetry.history,
                                 window_start=history_window_start,
+                                overwrite_existing=should_overwrite_history,
                             )
+                            self.last_imported_hours = imported
+                            self.last_skipped_existing_hours = skipped
                         except Exception as err:  # noqa: BLE001
                             self.last_imported_hours = 0
+                            self.last_skipped_existing_hours = 0
                             _LOGGER.warning(
                                 "%s: failed importing offline history into Recorder: %s",
-                                self.vehicle_name,
+                                self.log_label,
                                 err,
                             )
                         await self.async_persist_state()
                     else:
                         self.last_imported_hours = 0
+                        self.last_skipped_existing_hours = 0
+
+                    stats = telemetry.history_stats
+                    _LOGGER.info(
+                        "%s: flash history sync complete (parsed=%d/%s, imported=%dh, skipped_existing=%dh, overwrite=%s, elapsed=%dms)",
+                        self.log_label,
+                        len(telemetry.history),
+                        stats.trailer_records if stats else len(telemetry.history),
+                        self.last_imported_hours,
+                        self.last_skipped_existing_hours,
+                        should_overwrite_history,
+                        stats.elapsed_ms if stats else 0,
+                    )
 
             if seq_started > self._last_completed_history_seq:
                 self._last_completed_history_seq = seq_started
@@ -866,21 +955,74 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         finally:
             self._poll_done_event.set()
 
-    def _import_history_to_recorder(
+    async def _async_get_existing_statistic_hours(
+        self,
+        statistic_ids: set[str],
+        start_time: datetime,
+        end_time: datetime,
+    ) -> dict[str, set[datetime]]:
+        """Query Recorder LTS for hours that already have recorded data in [start_time, end_time)."""
+        existing_by_id: dict[str, set[datetime]] = {sid: set() for sid in statistic_ids}
+        if not statistic_ids:
+            return existing_by_id
+
+        try:
+            recorder = get_recorder_instance(self.hass)
+            raw = await recorder.async_add_executor_job(
+                statistics_during_period,
+                self.hass,
+                start_time,
+                end_time,
+                statistic_ids,
+                "hour",
+                None,
+                {"mean"},
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning(
+                "%s: could not query existing Recorder hours (falling back to full import): %s",
+                self.log_label,
+                err,
+            )
+            return existing_by_id
+
+        for sid, rows in (raw or {}).items():
+            target_set = existing_by_id.setdefault(sid, set())
+            for row in rows:
+                raw_start = row.get("start")
+                if isinstance(raw_start, (int, float)):
+                    ts_s = raw_start / 1000.0 if raw_start > 1e12 else float(raw_start)
+                    hr = datetime.fromtimestamp(ts_s, tz=dt_util.UTC).replace(
+                        minute=0, second=0, microsecond=0
+                    )
+                elif isinstance(raw_start, datetime):
+                    hr = dt_util.as_utc(raw_start).replace(
+                        minute=0, second=0, microsecond=0
+                    )
+                else:
+                    continue
+                if start_time <= hr < end_time:
+                    target_set.add(hr)
+        return existing_by_id
+
+    async def _async_import_history_to_recorder(
         self,
         samples: list[HistorySample],
         window_start: datetime | None = None,
-    ) -> int:
-        """Import only full completed past hours of offline samples into HA Long-Term Statistics.
+        overwrite_existing: bool = False,
+    ) -> tuple[int, int]:
+        """Import full completed past hours of offline samples into HA Long-Term Statistics.
 
+        Returns (imported_hours, skipped_existing_hours).
         Protects existing live Recorder hours by:
           - skipping the ongoing current hour (`hour_start >= current_hour_start`)
           - skipping the oldest truncated boundary hour if the dump starts past minute 4
           - requiring at least HISTORY_MIN_SAMPLES_PER_HOUR (20/30) samples per bucket
           - restricting to hours overlapping `window_start` when known (Away -> Home / downtime gap)
+          - skipping hours already present in Recorder LTS unless `overwrite_existing=True`
         """
         if not samples:
-            return 0
+            return 0, 0
 
         ent_reg = er.async_get(self.hass)
         voltage_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{self.mac}_voltage")
@@ -888,7 +1030,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         temp_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{self.mac}_temperature")
 
         if not voltage_eid:
-            return 0
+            return 0, 0
 
         current_hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
         oldest_ts = samples[0].timestamp
@@ -915,24 +1057,42 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             h for h, b in hourly.items() if len(b) >= HISTORY_MIN_SAMPLES_PER_HOUR
         )
         if not completed_hours:
-            return 0
+            return 0, 0
+
+        existing_map: dict[str, set[datetime]] = {}
+        if not overwrite_existing:
+            target_sids = {eid for eid in (voltage_eid, soc_eid, temp_eid) if eid}
+            existing_map = await self._async_get_existing_statistic_hours(
+                target_sids,
+                completed_hours[0],
+                completed_hours[-1] + timedelta(hours=1),
+            )
+
+        existing_v = existing_map.get(voltage_eid, set())
+        existing_s = existing_map.get(soc_eid, set()) if soc_eid else set()
+        existing_t = existing_map.get(temp_eid, set()) if temp_eid else set()
 
         v_stats: list[StatisticData] = []
         s_stats: list[StatisticData] = []
         t_stats: list[StatisticData] = []
+        skipped_existing = 0
 
         for hour in completed_hours:
             bucket = hourly[hour]
-            volts = [x.voltage for x in bucket]
-            v_stats.append(
-                StatisticData(
-                    start=hour,
-                    mean=round(sum(volts) / len(volts), 3),
-                    min=min(volts),
-                    max=max(volts),
+            if overwrite_existing or hour not in existing_v:
+                volts = [x.voltage for x in bucket]
+                v_stats.append(
+                    StatisticData(
+                        start=hour,
+                        mean=round(sum(volts) / len(volts), 3),
+                        min=min(volts),
+                        max=max(volts),
+                    )
                 )
-            )
-            if soc_eid:
+            else:
+                skipped_existing += 1
+
+            if soc_eid and (overwrite_existing or hour not in existing_s):
                 socs = [float(x.soc) for x in bucket]
                 s_stats.append(
                     StatisticData(
@@ -942,7 +1102,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         max=max(socs),
                     )
                 )
-            if temp_eid:
+            if temp_eid and (overwrite_existing or hour not in existing_t):
                 temps = [float(x.temperature) for x in bucket]
                 t_stats.append(
                     StatisticData(
@@ -995,12 +1155,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 ),
                 t_stats,
             )
-        _LOGGER.info(
-            "%s: imported %d full completed hours of offline history into Recorder",
-            self.vehicle_name,
-            len(completed_hours),
-        )
-        return len(completed_hours)
+        return len(v_stats), skipped_existing
 
     def _get_profile(self) -> dict[str, Any]:
         """Return active chemistry voltage thresholds."""

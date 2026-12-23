@@ -6,7 +6,6 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -34,12 +33,7 @@ class BM6SyncNowButton(CoordinatorEntity[BM6ProCoordinator], ButtonEntity):
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.mac}_sync_now"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
+        self._attr_device_info = coordinator.device_info
 
     @property
     def available(self) -> bool:
@@ -47,4 +41,4 @@ class BM6SyncNowButton(CoordinatorEntity[BM6ProCoordinator], ButtonEntity):
 
     async def async_press(self) -> None:
         """Handle button press."""
-        await self.coordinator.async_manual_sync()
+        await self.coordinator.async_manual_sync(import_to_recorder=True, overwrite_existing=False)

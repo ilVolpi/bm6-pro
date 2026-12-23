@@ -2,6 +2,16 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.5.0] - 2026-12-23
+### Added
+- **Gap-Safe Recorder Backfill (`overwrite_existing: false` default):** `_async_import_history_to_recorder()` now queries Home Assistant Recorder Long-Term Statistics (`statistics_during_period`) before importing and skips hours that already have live data, filling only genuine gaps (`skipped_existing_hours` reported in service response). Pass `overwrite_existing: true` on `bm6_pro.sync_now` to intentionally rewrite existing hourly statistics (e.g., after a parsing fix or development migration).
+- **Hardware Replacement Reconfigure Flow (`config_flow.py`):** Added native `Reconfigure` flow (`async_step_reconfigure`) to replace a vehicle's BM6 MAC address (or rename the vehicle) with atomic in-place migration of `DeviceRegistry`, `EntityRegistry` unique IDs (preserving every `entity_id` for 100% Recorder/LTS continuity), `.storage/` cranking archive, and `/config/www/bm6_pro/` JSON export.
+- **UI Vehicle & MAC Clarity:** Exposed Bluetooth `connections` and `serial_number` (MAC) in `DeviceInfo`, added `{name}` / `{mac}` banner to Options and Reconfigure flows, and added a native `Vehicle` (`device_id`) selector to `bm6_pro.sync_now` and `bm6_pro.get_cranking_history`.
+- **Production Logging Hygiene:** Logs the loaded integration version once at startup (read dynamically from `manifest.json`), prefixes all coordinator and BLE protocol logs uniformly with `Friendly Name (MAC)`, and moves verbose per-poll / `d15505` transport lines to `DEBUG` while emitting a single concise `INFO` summary per completed history sync.
+- **HACS / Marketplace Manifest Metadata:** Added `"categories": ["energy.meters_monitoring"]` and `"connectivity": ["bluetooth"]` to `manifest.json` to clear HACS Validation warnings.
+### Fixed
+- **Duplicate `Sync Now` Button Queueing (`coordinator.py`):** Added in-flight coalescing in `async_manual_sync()` so repeated button clicks while waiting on the shared BLE semaphore join the active request instead of stacking multiple back-to-back BLE polls.
+
 ## [0.4.9] - 2026-12-23
 ### Fixed
 - **Manual Sync race condition (`coordinator.py`):** Serialized `async_manual_sync()` with a per-vehicle lock, a generation sequence token, and semaphore-interior parameter snapshotting. Manual `bm6_pro.sync_now` calls can no longer be swallowed or cleared by an in-flight startup/periodic poll and bypass the 10-second Home Assistant coordinator debouncer via `async_refresh()`.

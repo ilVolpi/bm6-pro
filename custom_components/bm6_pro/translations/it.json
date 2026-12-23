@@ -17,10 +17,23 @@
           "offline_mode": "Comportamento quando Fuori Box",
           "history_sync": "Scarica storico offline al rientro"
         }
+      },
+      "reconfigure": {
+        "title": "Riconfigura sensore BM6 Pro",
+        "description": "Sostituisci il MAC address del sensore BM6 o rinomina **{name}** (MAC attuale: `{mac}`). Tutte le entità, lo storico Recorder, le statistiche a lungo termine e l'archivio avviamenti verranno mantenuti.",
+        "data": {
+          "mac": "Dispositivo BM6 (MAC Address)",
+          "name": "Nome Veicolo"
+        }
       }
     },
     "abort": {
-      "already_configured": "Questo sensore BM6 è già configurato."
+      "already_configured": "Questo sensore BM6 è già configurato.",
+      "reconfigure_successful": "Sensore BM6 Pro riconfigurato e migrato con successo."
+    },
+    "error": {
+      "invalid_mac": "Formato MAC Bluetooth non valido (atteso AA:BB:CC:DD:EE:FF).",
+      "already_configured": "Questo MAC address BM6 è già assegnato a un altro veicolo."
     }
   },
   "options": {
@@ -37,7 +50,8 @@
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
           "offline_mode": "Comportamento quando Fuori Box",
           "history_sync": "Scarica storico offline al rientro"
-        }
+        },
+        "description": "Veicolo: **{name}** — MAC: `{mac}`. Per sostituire il MAC del BM6 mantenendo lo storico, usa l'azione Riconfigura dal menu dell'integrazione."
       }
     }
   },

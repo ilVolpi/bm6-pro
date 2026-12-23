@@ -49,9 +49,10 @@ Forces an immediate serialized BLE poll with optional custom or full flash histo
 ```yaml
 action: bm6_pro.sync_now
 data:
-  mac: "3C:AB:72:EA:CB:04"      # Optional (omit to sync all vehicles sequentially)
+  device_id: "<select vehicle>"  # Optional UI picker (or use mac; omit both to sync all vehicles)
   full_history: true             # Requests 65535 records (firmware auto-clamps to actual flash)
   import_to_recorder: true       # Imports verified full completed hours into HA Long-Term Statistics
+  overwrite_existing: false      # Default false fills only missing hours; set true to force rewrite
 ```
 
 ### `bm6_pro.get_cranking_history`
@@ -90,6 +91,7 @@ Fired whenever a new (non-duplicate) cranking event is captured, carrying voltag
 2. Search for **BM6 Pro Battery Monitor** (or accept an auto-discovered `BM6` device).
 3. Select the vehicle's MAC address, set a friendly name, choose the battery chemistry profile, and adjust polling interval (`300 s` default recommended for ESP32 proxies) and concurrency (`1` recommended).
 4. *(Important)* Disable or remove any other BM6 integration targeting the same MAC address so only one integration claims GATT connections.
+5. **Replacing a BM6 Sensor:** Use **Settings → Devices & Services → BM6 Pro → `⋮` → Reconfigure** on the vehicle entry to assign a new MAC address while preserving all entity IDs, Recorder Long-Term Statistics, and archived cranking curves.
 
 ---
 

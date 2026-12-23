@@ -20,7 +20,6 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -66,12 +65,7 @@ class BM6BaseSensor(
         self._attr_translation_key = translation_key
         self._attr_unique_id = f"{coordinator.mac}_{key}"
         self._restored_value: Any = None
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, coordinator.mac)},
-            name=coordinator.vehicle_name,
-            manufacturer="BM6 Pro (@ilVolpi)",
-            model="Battery Monitor BM6",
-        )
+        self._attr_device_info = coordinator.device_info
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
