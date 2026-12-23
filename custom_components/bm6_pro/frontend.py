@@ -19,6 +19,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     ADVISORY_COLORS,
+    ADVISORY_UNKNOWN,
+    DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     PANEL_ICON,
     PANEL_TITLE,
@@ -89,23 +91,146 @@ def _resolve_device_id(hass: HomeAssistant, mac: str) -> str | None:
     return dev.id if dev is not None else None
 
 
+def _read_state_float(hass: HomeAssistant, entity_id: str | None) -> tuple[float | None, datetime | None]:
+    """Read numeric state and last_updated from HA state machine as bootstrap fallback."""
+    if not entity_id or not hasattr(hass, "states"):
+        return None, None
+    st = hass.states.get(entity_id)
+    if st is None or st.state in (None, "", "unknown", "unavailable"):
+        return None, None
+    try:
+        return float(st.state), getattr(st, "last_updated", None)
+    except (TypeError, ValueError):
+        return None, None
+
+
+def _normalize_cranking_entry(entry: dict[str, Any], charge_th: float) -> dict[str, Any]:
+    """Ensure legacy archived cranking dicts expose pre_crank_voltage, voltage_drop & computed_status."""
+    item = dict(entry)
+    samples = item.get("samples")
+    if not isinstance(samples, list):
+        samples = []
+
+    pre_v = item.get("pre_crank_voltage")
+    if pre_v is None and samples:
+        try:
+            pre_v = round(float(samples[0]), 2)
+            item["pre_crank_voltage"] = pre_v
+        except (TypeError, ValueError):
+            pre_v = None
+
+    crank_v = item.get("cranking_voltage")
+    if item.get("voltage_drop") is None and pre_v is not None and crank_v is not None:
+        try:
+            item["voltage_drop"] = round(float(pre_v) - float(crank_v), 2)
+        except (TypeError, ValueError):
+            pass
+
+    if not item.get("computed_status"):
+        raw_status = str(item.get("status", "unknown"))
+        try:
+            weak = (raw_status == "low") or (crank_v is not None and float(crank_v) < 9.6)
+        except (TypeError, ValueError):
+            weak = raw_status == "low"
+        if not weak:
+            item["computed_status"] = "normal" if raw_status != "unknown" else "unknown"
+        else:
+            rest_soc = item.get("resting_soc")
+            well_charged = (
+                (rest_soc is not None and int(rest_soc) >= 90)
+                or (pre_v is not None and float(pre_v) >= charge_th + 0.15)
+            )
+            item["computed_status"] = "degraded" if well_charged else "low"
+
+    return item
+
+
 async def _serialize_vehicle(
     hass: HomeAssistant, coordinator: BM6ProCoordinator
 ) -> dict[str, Any]:
-    """Build complete dashboard payload for a single BM6 vehicle."""
+    """Build complete dashboard payload for a single BM6 vehicle including freshness status."""
     await coordinator._async_load_storage()  # noqa: SLF001
 
+    now = dt_util.utcnow()
     prof = coordinator._get_profile()  # noqa: SLF001
-    t = coordinator.last_valid_telemetry
-    advisory, reasons = coordinator.compute_battery_advisory()
-    c = coordinator.last_cranking
+    charge_th = float(prof["charge"])
+    entities = _resolve_vehicle_entities(hass, coordinator)
 
+    t = coordinator.last_valid_telemetry
+    voltage = t.voltage if t else None
+    voltage_25c = coordinator.get_compensated_voltage()
+    soc = coordinator.get_effective_soc()
+    temperature = t.temperature if t else None
+    charging_flag = t.charging_flag if t else None
+    data_ts: datetime | None = coordinator.last_poll_success
+
+    # One-time bootstrap fallback from restored HA entity states (e.g. first boot after upgrade while Away)
+    if voltage is None:
+        v_fb, v_ts = _read_state_float(hass, entities.get("voltage"))
+        if v_fb is not None:
+            voltage = round(v_fb, 2)
+            v25_fb, _ = _read_state_float(hass, entities.get("voltage_25c"))
+            if v25_fb is not None:
+                voltage_25c = round(v25_fb, 2)
+            soc_fb, _ = _read_state_float(hass, entities.get("soc"))
+            if soc_fb is not None:
+                soc = int(round(soc_fb))
+            temp_fb, _ = _read_state_float(hass, entities.get("temperature"))
+            if temp_fb is not None:
+                temperature = int(round(temp_fb))
+            if data_ts is None:
+                data_ts = coordinator.last_seen or v_ts
+
+    advisory, reasons = coordinator.compute_battery_advisory()
+    # Keep last known cached advisory visible (marked stale) when proxy is offline or after restart while Away
+    if advisory == ADVISORY_UNKNOWN:
+        if coordinator.current_advisory != ADVISORY_UNKNOWN:
+            advisory = coordinator.current_advisory
+            reasons = list(coordinator.current_advisory_reasons)
+        elif entities.get("battery_advisory") and hasattr(hass, "states"):
+            adv_st = hass.states.get(entities["battery_advisory"])
+            if adv_st and adv_st.state in ADVISORY_COLORS and adv_st.state != ADVISORY_UNKNOWN:
+                advisory = adv_st.state
+
+    scan_interval_s = (
+        int(coordinator.update_interval.total_seconds())
+        if coordinator.update_interval
+        else DEFAULT_SCAN_INTERVAL
+    )
+    stale_after_s = max(scan_interval_s * 2 + 60, 720)
+    data_age_s: int | None = None
+    if data_ts is not None:
+        data_age_s = max(0, int((now - dt_util.as_utc(data_ts)).total_seconds()))
+
+    if voltage is None:
+        is_live = False
+        stale_reason: str | None = "no_data"
+    elif not coordinator.scanner_online:
+        is_live = False
+        stale_reason = "proxy_offline"
+    elif not coordinator.is_in_box:
+        is_live = False
+        stale_reason = "away"
+    elif coordinator.consecutive_errors > 0:
+        is_live = False
+        stale_reason = "read_error"
+    elif data_age_s is None or data_age_s > stale_after_s:
+        is_live = False
+        stale_reason = "outdated"
+    else:
+        is_live = True
+        stale_reason = None
+
+    c = coordinator.last_cranking
     latest_cranking: dict[str, Any] | None = None
     if c is not None:
-        latest_cranking = c.to_storage_dict()
+        latest_cranking = _normalize_cranking_entry(c.to_storage_dict(), charge_th)
         latest_cranking["computed_status"] = coordinator.compute_cranking_status()
 
-    recent_archive = list(reversed(coordinator.cranking_archive[-MAX_PANEL_CRANKING_ARCHIVE:]))
+    recent_archive = [
+        _normalize_cranking_entry(ev, charge_th)
+        for ev in reversed(coordinator.cranking_archive[-MAX_PANEL_CRANKING_ARCHIVE:])
+    ]
 
     return {
         "entry_id": coordinator.entry.entry_id,
@@ -114,26 +239,30 @@ async def _serialize_vehicle(
         "vehicle_name": coordinator.vehicle_name,
         "battery_type": coordinator.battery_type,
         "soc_mode": coordinator.soc_mode,
-        "entities": _resolve_vehicle_entities(hass, coordinator),
+        "entities": entities,
         "thresholds": {
             "v0": float(prof["v0"]),
             "damage": float(prof["damage"]),
             "asap": float(prof["asap"]),
-            "charge": float(prof["charge"]),
+            "charge": charge_th,
             "v100": float(prof["v100"]),
             "charging": float(prof["charging"]),
             "sulfates": bool(prof.get("sulfates", True)),
         },
         "live": {
-            "voltage": t.voltage if t else None,
-            "voltage_25c": coordinator.get_compensated_voltage(),
-            "soc": coordinator.get_effective_soc(),
-            "temperature": t.temperature if t else None,
-            "charging_flag": t.charging_flag if t else None,
+            "voltage": voltage,
+            "voltage_25c": voltage_25c,
+            "soc": soc,
+            "temperature": temperature,
+            "charging_flag": charging_flag,
             "state": coordinator.compute_battery_state(),
             "in_box": coordinator.is_in_box,
             "scanner_online": coordinator.scanner_online,
             "rssi": coordinator.rssi,
+            "is_live": is_live,
+            "stale_reason": stale_reason,
+            "data_timestamp": dt_util.as_utc(data_ts).isoformat() if data_ts else None,
+            "data_age_s": data_age_s,
             "last_seen": (
                 coordinator.last_seen.isoformat() if coordinator.last_seen else None
             ),
@@ -315,7 +444,7 @@ async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
             frontend_url_path=PANEL_URL_PATH,
             sidebar_title=PANEL_TITLE,
             sidebar_icon=PANEL_ICON,
-            module_url=f"{STATIC_URL_PATH}/bm6-pro-panel.js?v={version}",
+            module_url=f"{STATIC_URL_PATH}/bm6-pro-panel.js?v={version}-r2",
             embed_iframe=False,
             require_admin=False,
         )

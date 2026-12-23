@@ -1,13 +1,13 @@
 /**
  * BM6 Pro Battery Monitor — Custom Sidebar Panel (Zero-Dependency ES Module)
- * Native Home Assistant theme support, dynamic chemistry-calibrated SVG gauges,
- * 4-level traffic-light advisory, Recorder/LTS voltage history, and 100 Hz cranking archive.
+ * Native Home Assistant Light/Dark theme support, arc-mounted chemistry-calibrated SVG gauges,
+ * 4-level traffic-light advisory, live vs cached/stale data indicators, Recorder/LTS voltage
+ * history, and 100 Hz cranking archive viewer.
  */
 
 const I18N = {
   en: {
     title: "BM6 Pro",
-    subtitle: "12V Battery Telemetry & Diagnostics",
     syncAll: "Sync All",
     sync: "Sync",
     syncing: "Syncing...",
@@ -21,6 +21,14 @@ const I18N = {
     presenceHome: "In Range",
     presenceAway: "Away",
     proxyOffline: "Proxy Offline",
+    liveBadge: "Live",
+    cachedBadge: "Cached",
+    staleAway: "Cached (Away)",
+    staleProxy: "Cached (Proxy Offline)",
+    staleError: "Read Error",
+    staleOutdated: "Stale Data",
+    noData: "No Data",
+    lastReadingPrefix: "Last reading",
     soc: "State of Charge",
     temp: "Temperature",
     state: "State",
@@ -82,7 +90,6 @@ const I18N = {
   },
   it: {
     title: "BM6 Pro",
-    subtitle: "Telemetria e Diagnostica Batterie 12V",
     syncAll: "Sincronizza Tutti",
     sync: "Sincronizza",
     syncing: "Sync...",
@@ -96,6 +103,14 @@ const I18N = {
     presenceHome: "In Portata",
     presenceAway: "Fuori Portata",
     proxyOffline: "Proxy Offline",
+    liveBadge: "Live",
+    cachedBadge: "Storico",
+    staleAway: "Dato storico (Fuori portata)",
+    staleProxy: "Dato storico (Proxy offline)",
+    staleError: "Errore lettura",
+    staleOutdated: "Dato non recente",
+    noData: "Nessun dato",
+    lastReadingPrefix: "Ultimo dato",
     soc: "Carica (SoC)",
     temp: "Temperatura",
     state: "Stato",
@@ -150,9 +165,9 @@ const I18N = {
     },
     ago: {
       justNow: "adesso",
-      min: "min fa",
-      hour: "h fa",
-      day: "g fa",
+      min: " min fa",
+      hour: " h fa",
+      day: " g fa",
     },
   },
 };
@@ -171,7 +186,7 @@ const COLOR_MAP = {
   yellow: { fg: "#b28704", bg: "rgba(251, 192, 45, 0.18)", dot: "#fbc02d", border: "rgba(251, 192, 45, 0.50)" },
   red: { fg: "#c62828", bg: "rgba(239, 83, 80, 0.16)", dot: "#ef5350", border: "rgba(239, 83, 80, 0.45)" },
   purple: { fg: "#7b1fa2", bg: "rgba(171, 71, 188, 0.18)", dot: "#ab47bc", border: "rgba(171, 71, 188, 0.50)" },
-  unknown: { fg: "var(--secondary-text-color)", bg: "rgba(128, 128, 128, 0.12)", dot: "#9e9e9e", border: "rgba(128, 128, 128, 0.3)" },
+  unknown: { fg: "var(--secondary-text-color)", bg: "rgba(128, 128, 128, 0.12)", dot: "#9e9e9e", border: "rgba(128, 128, 128, 0.30)" },
 };
 
 function esc(str) {
@@ -238,6 +253,10 @@ function describeArc(cx, cy, r, startDeg, endDeg) {
   return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
 }
 
+function thLabel(val) {
+  return `${Number(val).toFixed(2)}V`;
+}
+
 class BM6ProPanel extends HTMLElement {
   constructor() {
     super();
@@ -255,6 +274,7 @@ class BM6ProPanel extends HTMLElement {
     this._error = null;
     this._lastStateSig = "";
     this._refreshTimer = null;
+    this._clockTimer = null;
     this._renderedOnce = false;
   }
 
@@ -280,7 +300,6 @@ class BM6ProPanel extends HTMLElement {
       this._loadAll();
       return;
     }
-    // Lightweight reactivity: if any tracked BM6 entity state changed, throttle a dashboard refresh
     if (this._vehicles.length > 0 && hass?.states) {
       let sig = "";
       for (const v of this._vehicles) {
@@ -305,10 +324,17 @@ class BM6ProPanel extends HTMLElement {
     if (this._hass && !this._renderedOnce) {
       this._loadAll();
     }
+    clearInterval(this._clockTimer);
+    this._clockTimer = setInterval(() => {
+      if (this._renderedOnce && this._vehicles.length > 0) {
+        this._render();
+      }
+    }, 30000);
   }
 
   disconnectedCallback() {
     clearTimeout(this._refreshTimer);
+    clearInterval(this._clockTimer);
   }
 
   _t() {
@@ -411,13 +437,47 @@ class BM6ProPanel extends HTMLElement {
     }
   }
 
-  _buildGaugeSvg(v) {
+  _getFreshnessMeta(v, t) {
+    const isLive = Boolean(v.live?.is_live);
+    const reason = v.live?.stale_reason || null;
+    const ageStr = v.live?.data_timestamp ? fmtRelativeTime(v.live.data_timestamp, t) : null;
+
+    if (isLive) {
+      return {
+        isLive: true,
+        isStale: false,
+        pillClass: "pill-live",
+        pillText: ageStr ? `${t.liveBadge} · ${ageStr}` : t.liveBadge,
+        ageStr,
+        shortLabel: t.liveBadge,
+      };
+    }
+
+    let label = t.cachedBadge;
+    if (reason === "no_data") label = t.noData;
+    else if (reason === "proxy_offline") label = t.staleProxy;
+    else if (reason === "read_error") label = t.staleError;
+    else if (reason === "away") label = t.staleAway;
+    else if (reason === "outdated") label = t.staleOutdated;
+
+    const pillClass = (reason === "proxy_offline" || reason === "read_error") ? "pill-stale-err" : "pill-stale";
+    return {
+      isLive: false,
+      isStale: true,
+      pillClass,
+      pillText: ageStr ? `${label} · ${ageStr}` : label,
+      ageStr,
+      shortLabel: label,
+    };
+  }
+
+  _buildGaugeSvg(v, freshness, t) {
     const th = v.thresholds;
     const isLi = v.battery_type === "lithium";
     const vMin = isLi ? 11.8 : 11.5;
     const vMax = isLi ? 14.6 : 14.8;
     const cx = 110;
-    const cy = 102;
+    const cy = 104;
     const r = 82;
 
     const valToDeg = (val) => {
@@ -437,36 +497,44 @@ class BM6ProPanel extends HTMLElement {
       .filter((s) => s.to > s.from)
       .map((s) => {
         const d = describeArc(cx, cy, r, valToDeg(s.from), valToDeg(s.to));
-        return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="14" stroke-linecap="butt" opacity="0.92"/>`;
+        return `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="15" stroke-linecap="butt"/>`;
       })
       .join("");
 
+    // Option A: Arc-mounted pointer straddling the colored band (zero overlap with center voltage text)
     const liveV = v.live.voltage;
-    let needleHtml = "";
+    let pointerHtml = "";
     if (liveV !== null && liveV !== undefined) {
       const deg = valToDeg(liveV);
-      const tip = polarToCartesian(cx, cy, r - 6, deg);
-      const baseL = polarToCartesian(cx, cy, 7, deg - 90);
-      const baseR = polarToCartesian(cx, cy, 7, deg + 90);
-      needleHtml = `
-        <polygon points="${tip.x.toFixed(1)},${tip.y.toFixed(1)} ${baseL.x.toFixed(1)},${baseL.y.toFixed(1)} ${baseR.x.toFixed(1)},${baseR.y.toFixed(1)}" fill="var(--primary-text-color)"/>
-        <circle cx="${cx}" cy="${cy}" r="6" fill="var(--primary-text-color)"/>
-        <circle cx="${cx}" cy="${cy}" r="2.5" fill="var(--card-background-color)"/>
+      const innerTip = polarToCartesian(cx, cy, r - 14, deg);
+      const outerMid = polarToCartesian(cx, cy, r + 10, deg);
+      const outerL = polarToCartesian(cx, cy, r + 9, deg - 4.2);
+      const outerR = polarToCartesian(cx, cy, r + 9, deg + 4.2);
+      const bandIn = polarToCartesian(cx, cy, r - 7, deg);
+      const bandOut = polarToCartesian(cx, cy, r + 7, deg);
+      pointerHtml = `
+        <line x1="${bandIn.x.toFixed(1)}" y1="${bandIn.y.toFixed(1)}" x2="${bandOut.x.toFixed(1)}" y2="${bandOut.y.toFixed(1)}" stroke="var(--card-background-color)" stroke-width="5" stroke-linecap="round"/>
+        <polygon points="${innerTip.x.toFixed(1)},${innerTip.y.toFixed(1)} ${outerL.x.toFixed(1)},${outerL.y.toFixed(1)} ${outerMid.x.toFixed(1)},${outerMid.y.toFixed(1)} ${outerR.x.toFixed(1)},${outerR.y.toFixed(1)}" fill="var(--primary-text-color)" stroke="var(--card-background-color)" stroke-width="2" stroke-linejoin="round"/>
       `;
     }
 
     const v25Text = v.live.voltage_25c !== null && v.live.voltage_25c !== undefined
       ? `${fmtNum(v.live.voltage_25c, 2)} V @ 25°C`
       : "";
+    const subLine = freshness.isStale && freshness.ageStr
+      ? `${t.lastReadingPrefix} · ${freshness.ageStr}`
+      : v25Text;
+    const staleCls = freshness.isStale ? "gauge-stale" : "";
 
     return `
-      <svg class="gauge-svg" viewBox="0 0 220 132" role="img" aria-label="Voltage gauge">
-        ${arcsHtml}
-        ${needleHtml}
+      <svg class="gauge-svg ${staleCls}" viewBox="0 0 220 132" role="img" aria-label="Voltage gauge">
+        <g class="gauge-arcs">${arcsHtml}</g>
+        ${pointerHtml}
         <text x="${cx}" y="${cy - 18}" text-anchor="middle" class="gauge-val">${fmtNum(liveV, 2)} V</text>
-        <text x="${cx}" y="${cy + 22}" text-anchor="middle" class="gauge-sub">${esc(v25Text)}</text>
-        <text x="16" y="${cy + 16}" text-anchor="start" class="gauge-tick">${vMin.toFixed(1)}V</text>
-        <text x="204" y="${cy + 16}" text-anchor="end" class="gauge-tick">${vMax.toFixed(1)}V</text>
+        <text x="${cx}" y="${cy + 1}" text-anchor="middle" class="gauge-sub">${esc(v25Text)}</text>
+        ${freshness.isStale && freshness.ageStr ? `<text x="${cx}" y="${cy + 17}" text-anchor="middle" class="gauge-stale-lbl">${esc(subLine)}</text>` : ""}
+        <text x="14" y="${cy + 17}" text-anchor="start" class="gauge-tick">${vMin.toFixed(1)}V</text>
+        <text x="206" y="${cy + 17}" text-anchor="end" class="gauge-tick">${vMax.toFixed(1)}V</text>
       </svg>
     `;
   }
@@ -547,13 +615,7 @@ class BM6ProPanel extends HTMLElement {
     const arch = v.cranking?.recent_archive || [];
     const idx = this._selectedCrankIdx[v.mac] || 0;
     if (arch.length > 0 && arch[idx]) {
-      const item = { ...arch[idx] };
-      if (idx === 0 && v.cranking?.latest?.computed_status) {
-        item.computed_status = v.cranking.latest.computed_status;
-      } else {
-        item.computed_status = item.status || "unknown";
-      }
-      return item;
+      return arch[idx];
     }
     return v.cranking?.latest || null;
   }
@@ -618,9 +680,10 @@ class BM6ProPanel extends HTMLElement {
   }
 
   _buildVehicleCard(v, t) {
+    const freshness = this._getFreshnessMeta(v, t);
     const advState = v.advisory?.state || "unknown";
     const advColorKey = v.advisory?.level_color || "unknown";
-    const cStyle = COLOR_MAP[advColorKey] || COLOR_MAP.unknown;
+    const cStyle = freshness.isStale ? COLOR_MAP.unknown : (COLOR_MAP[advColorKey] || COLOR_MAP.unknown);
     const isSyncing = this._syncingMacs.has(v.mac) || this._syncingAll;
 
     let presenceClass = "pill-away";
@@ -643,17 +706,22 @@ class BM6ProPanel extends HTMLElement {
       .slice(0, 2);
 
     const etaParts = [];
-    if (v.advisory?.estimated_hours_to_charge !== null && v.advisory?.estimated_hours_to_charge !== undefined) {
-      etaParts.push(`${t.etaCharge} ~${v.advisory.estimated_hours_to_charge}h`);
+    if (freshness.isLive) {
+      if (v.advisory?.estimated_hours_to_charge !== null && v.advisory?.estimated_hours_to_charge !== undefined) {
+        etaParts.push(`${t.etaCharge} ~${v.advisory.estimated_hours_to_charge}h`);
+      }
+      if (v.advisory?.estimated_hours_to_damage !== null && v.advisory?.estimated_hours_to_damage !== undefined) {
+        etaParts.push(`${t.etaDamage} ~${v.advisory.estimated_hours_to_damage}h`);
+      }
     }
-    if (v.advisory?.estimated_hours_to_damage !== null && v.advisory?.estimated_hours_to_damage !== undefined) {
-      etaParts.push(`${t.etaDamage} ~${v.advisory.estimated_hours_to_damage}h`);
-    }
-    const advDetail = [...reasonTexts, ...etaParts].join(" · ");
+    const staleNote = freshness.isStale ? [freshness.pillText] : [];
+    const advDetail = [...staleNote, ...reasonTexts, ...etaParts].join(" · ");
 
     const socVal = v.live.soc;
     const socPct = socVal !== null && socVal !== undefined ? clamp(Number(socVal), 0, 100) : 0;
-    const socColor = socPct >= 75 ? "#43a047" : (socPct >= 45 ? "#fbc02d" : "#ef5350");
+    const socColor = freshness.isStale
+      ? "#9e9e9e"
+      : (socPct >= 75 ? "#43a047" : (socPct >= 45 ? "#fbc02d" : "#ef5350"));
 
     let driftText = t.noDriftYet;
     if (v.advisory?.post_charge_lockout) {
@@ -682,7 +750,7 @@ class BM6ProPanel extends HTMLElement {
       : `<span class="veh-name">${esc(v.vehicle_name)}</span>`;
 
     return `
-      <section class="veh-card">
+      <section class="veh-card ${freshness.isStale ? "card-stale" : ""}">
         <div class="veh-header">
           <div class="veh-title-col">
             <div class="veh-title-row">
@@ -691,6 +759,9 @@ class BM6ProPanel extends HTMLElement {
             </div>
             <div class="veh-meta">
               <span class="pill ${presenceClass}">${esc(presenceLabel)}</span>
+              <span class="pill ${freshness.pillClass}">
+                <span class="pill-dot"></span>${esc(freshness.pillText)}
+              </span>
               <span class="meta-txt">${esc(rssiTxt)}</span>
               <span class="meta-txt">${esc(v.mac)}</span>
             </div>
@@ -700,7 +771,7 @@ class BM6ProPanel extends HTMLElement {
           </button>
         </div>
 
-        <div class="adv-banner" style="background:${cStyle.bg}; border-color:${cStyle.border}; color:${cStyle.fg}">
+        <div class="adv-banner ${freshness.isStale ? "adv-stale" : ""}" style="background:${cStyle.bg}; border-color:${cStyle.border}; color:${cStyle.fg}">
           <span class="adv-dot" style="background:${cStyle.dot}"></span>
           <div class="adv-body">
             <div class="adv-title">${esc(advTitle)}</div>
@@ -708,8 +779,8 @@ class BM6ProPanel extends HTMLElement {
           </div>
         </div>
 
-        <div class="gauge-row">
-          <div class="gauge-col">${this._buildGaugeSvg(v)}</div>
+        <div class="gauge-row ${freshness.isStale ? "kpi-muted" : ""}">
+          <div class="gauge-col">${this._buildGaugeSvg(v, freshness, t)}</div>
           <div class="kpi-grid">
             <div class="kpi-box">
               <div class="kpi-lbl">${esc(t.soc)}</div>
@@ -923,7 +994,7 @@ class BM6ProPanel extends HTMLElement {
           gap: 12px;
           background: var(--app-header-background-color, var(--primary-color, #03a9f4));
           color: var(--app-header-text-color, #ffffff);
-          box-shadow: 0 2px 4px rgba(0,0,0,0.12);
+          border-bottom: 1px solid var(--divider-color, rgba(0,0,0,0.12));
         }
         .topbar-left {
           display: flex;
@@ -938,10 +1009,11 @@ class BM6ProPanel extends HTMLElement {
         }
         .topbar-ver {
           font-size: 11px;
-          opacity: 0.8;
-          padding: 2px 7px;
+          font-weight: 600;
+          padding: 2px 8px;
           border-radius: 999px;
-          background: rgba(255,255,255,0.18);
+          border: 1px solid var(--divider-color, rgba(128,128,128,0.3));
+          background: color-mix(in srgb, currentColor 8%, transparent);
         }
         .topbar-actions {
           display: flex;
@@ -953,24 +1025,28 @@ class BM6ProPanel extends HTMLElement {
           display: inline-flex;
           border-radius: 8px;
           overflow: hidden;
-          border: 1px solid rgba(255,255,255,0.35);
-          background: rgba(0,0,0,0.12);
+          border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+          background: color-mix(in srgb, currentColor 6%, transparent);
         }
         .seg-btn {
           border: none;
           background: transparent;
           color: inherit;
-          padding: 6px 10px;
+          padding: 6px 11px;
           font-size: 12px;
           font-weight: 600;
           cursor: pointer;
         }
+        .seg-btn:hover:not(.active) {
+          background: color-mix(in srgb, currentColor 12%, transparent);
+        }
         .seg-btn.active {
-          background: rgba(255,255,255,0.28);
+          background: var(--primary-color, #03a9f4);
+          color: #ffffff;
         }
         .hdr-btn {
-          border: 1px solid rgba(255,255,255,0.4);
-          background: rgba(255,255,255,0.14);
+          border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+          background: color-mix(in srgb, currentColor 6%, transparent);
           color: inherit;
           border-radius: 8px;
           padding: 6px 12px;
@@ -978,8 +1054,10 @@ class BM6ProPanel extends HTMLElement {
           font-weight: 600;
           cursor: pointer;
         }
-        .hdr-btn:hover:not(:disabled) { background: rgba(255,255,255,0.25); }
-        .hdr-btn:disabled { opacity: 0.55; cursor: wait; }
+        .hdr-btn:hover:not(:disabled) {
+          background: color-mix(in srgb, currentColor 14%, transparent);
+        }
+        .hdr-btn:disabled { opacity: 0.45; cursor: wait; }
 
         .content {
           max-width: 1480px;
@@ -1052,7 +1130,7 @@ class BM6ProPanel extends HTMLElement {
         .veh-meta {
           display: flex;
           align-items: center;
-          gap: 8px;
+          gap: 6px;
           margin-top: 5px;
           flex-wrap: wrap;
         }
@@ -1062,14 +1140,26 @@ class BM6ProPanel extends HTMLElement {
           font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         }
         .pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
           font-size: 11px;
           font-weight: 600;
           padding: 2px 8px;
           border-radius: 999px;
         }
-        .pill-home { background: rgba(67,160,71,0.16); color: #2e7d32; }
+        .pill-dot {
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          background: currentColor;
+        }
+        .pill-home { background: rgba(67,160,71,0.15); color: #2e7d32; }
         .pill-away { background: rgba(158,158,158,0.18); color: var(--secondary-text-color); }
         .pill-offline { background: rgba(239,83,80,0.18); color: #c62828; }
+        .pill-live { background: rgba(3,169,244,0.12); color: var(--primary-color, #0288d1); }
+        .pill-stale { background: rgba(128,128,128,0.16); color: var(--secondary-text-color); border: 1px dashed rgba(128,128,128,0.45); }
+        .pill-stale-err { background: rgba(245,124,0,0.16); color: #e65100; border: 1px dashed rgba(245,124,0,0.5); }
 
         .btn-sync {
           border: 1px solid var(--divider-color, rgba(0,0,0,0.18));
@@ -1093,6 +1183,10 @@ class BM6ProPanel extends HTMLElement {
           border-radius: 10px;
           border: 1px solid transparent;
         }
+        .adv-banner.adv-stale {
+          border-style: dashed;
+          opacity: 0.85;
+        }
         .adv-dot {
           width: 12px;
           height: 12px;
@@ -1105,7 +1199,7 @@ class BM6ProPanel extends HTMLElement {
 
         .gauge-row {
           display: grid;
-          grid-template-columns: 185px 1fr;
+          grid-template-columns: 192px 1fr;
           gap: 12px;
           align-items: center;
         }
@@ -1113,15 +1207,26 @@ class BM6ProPanel extends HTMLElement {
           .gauge-row { grid-template-columns: 1fr; }
           .cards-grid { grid-template-columns: 1fr; }
         }
-        .gauge-svg { width: 100%; max-width: 210px; display: block; margin: 0 auto; }
+        .gauge-svg { width: 100%; max-width: 215px; display: block; margin: 0 auto; }
+        .gauge-svg.gauge-stale .gauge-arcs {
+          filter: grayscale(100%);
+          opacity: 0.48;
+        }
+        .gauge-svg.gauge-stale .gauge-val {
+          fill: var(--secondary-text-color);
+        }
         .gauge-val { font-size: 23px; font-weight: 700; fill: var(--primary-text-color); }
         .gauge-sub { font-size: 11px; fill: var(--secondary-text-color); }
+        .gauge-stale-lbl { font-size: 10px; font-weight: 600; fill: var(--secondary-text-color); }
         .gauge-tick { font-size: 10px; fill: var(--secondary-text-color); }
 
         .kpi-grid {
           display: grid;
           grid-template-columns: 1fr 1fr;
           gap: 8px;
+        }
+        .kpi-muted .kpi-box {
+          opacity: 0.78;
         }
         .kpi-box {
           padding: 8px 10px;
@@ -1251,21 +1356,18 @@ class BM6ProPanel extends HTMLElement {
       </main>
     `;
 
-    // Wire HA native menu button properties
     const menuBtn = this.shadowRoot.querySelector("ha-menu-button");
     if (menuBtn) {
       menuBtn.hass = this._hass;
       menuBtn.narrow = this._narrow;
     }
 
-    // Wire header actions
     for (const btn of this.shadowRoot.querySelectorAll("[data-range]")) {
       btn.addEventListener("click", () => this._setRange(btn.getAttribute("data-range")));
     }
     this.shadowRoot.getElementById("btn-sync-all")?.addEventListener("click", () => this._syncAll());
     this.shadowRoot.getElementById("btn-refresh")?.addEventListener("click", () => this._loadAll());
 
-    // Wire per-vehicle sync buttons & cranking archive selectors
     for (const btn of this.shadowRoot.querySelectorAll("[data-sync-mac]")) {
       btn.addEventListener("click", () => this._syncVehicle(btn.getAttribute("data-sync-mac")));
     }
@@ -1279,10 +1381,6 @@ class BM6ProPanel extends HTMLElement {
 
     this._bindInteractiveCharts();
   }
-}
-
-function thLabel(val) {
-  return `${Number(val).toFixed(2)}V`;
 }
 
 if (!customElements.get("bm6-pro-panel")) {

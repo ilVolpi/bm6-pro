@@ -366,7 +366,21 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 "last_raw_dump": (
                     self.last_raw_dump.isoformat() if self.last_raw_dump else None
                 ),
+                "last_poll_success": (
+                    self.last_poll_success.isoformat() if self.last_poll_success else None
+                ),
             },
+            "last_telemetry": (
+                {
+                    "voltage": self.last_valid_telemetry.voltage,
+                    "soc": self.last_valid_telemetry.soc,
+                    "temperature": self.last_valid_telemetry.temperature,
+                    "charging_flag": self.last_valid_telemetry.charging_flag,
+                    "device_flag": self.last_valid_telemetry.device_flag,
+                }
+                if self.last_valid_telemetry is not None
+                else None
+            ),
             "analytics": {
                 "last_charging_end": (
                     self.last_charging_end.isoformat() if self.last_charging_end else None
@@ -374,6 +388,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 "yellow_since": self.yellow_since.isoformat() if self.yellow_since else None,
                 "red_since": self.red_since.isoformat() if self.red_since else None,
                 "current_advisory": self.current_advisory,
+                "current_advisory_reasons": list(self.current_advisory_reasons),
                 "fast_resting_samples": [
                     [round(ts, 1), round(v, 3)] for ts, v in self._fast_resting_samples[-32:]
                 ],
@@ -411,6 +426,21 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self.last_history_sync = _parse_iso_dt(raw_presence.get("last_history_sync"))
             if self.last_raw_dump is None:
                 self.last_raw_dump = _parse_iso_dt(raw_presence.get("last_raw_dump"))
+            if self.last_poll_success is None:
+                self.last_poll_success = _parse_iso_dt(raw_presence.get("last_poll_success"))
+
+        raw_tel = stored.get("last_telemetry")
+        if isinstance(raw_tel, dict) and self.last_valid_telemetry is None:
+            try:
+                self.last_valid_telemetry = BM6Telemetry(
+                    voltage=float(raw_tel["voltage"]),
+                    soc=int(raw_tel["soc"]),
+                    temperature=int(raw_tel["temperature"]),
+                    charging_flag=int(raw_tel.get("charging_flag", 0)),
+                    device_flag=int(raw_tel.get("device_flag", 1)),
+                )
+            except (KeyError, TypeError, ValueError):
+                pass
 
         raw_archive = stored.get("cranking_archive")
         if isinstance(raw_archive, list):
@@ -439,6 +469,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 ADVISORY_DAMAGE_RISK,
             ):
                 self.current_advisory = saved_adv
+                saved_reasons = raw_analytics.get("current_advisory_reasons")
+                if isinstance(saved_reasons, list):
+                    self.current_advisory_reasons = [str(r) for r in saved_reasons]
             if not self._fast_resting_samples and isinstance(
                 raw_analytics.get("fast_resting_samples"), list
             ):
