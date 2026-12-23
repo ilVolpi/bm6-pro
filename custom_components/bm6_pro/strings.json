@@ -59,13 +59,7 @@
   "entity": {
     "binary_sensor": {
       "in_box": {
-        "name": "In Box"
-      },
-      "sulfation_risk": {
-        "name": "Sulfation Risk"
-      },
-      "charge_recommended": {
-        "name": "Charge Recommended"
+        "name": "Presence"
       }
     },
     "button": {
@@ -102,8 +96,8 @@
         "state": {
           "ok": "OK",
           "charge_recommended": "Charge Recommended",
-          "charge_and_retest": "Charge & Retest",
-          "battery_degraded": "Battery Degraded",
+          "charge_asap": "Charge ASAP",
+          "damage_risk": "Damage Risk (Sulfation / Deep Discharge)",
           "unknown": "Unknown"
         }
       },
@@ -118,6 +112,7 @@
         "state": {
           "normal": "Normal",
           "low": "Low",
+          "degraded": "Degraded (Weak Cranking)",
           "unknown": "Unknown"
         }
       },

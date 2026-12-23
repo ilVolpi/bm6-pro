@@ -13,7 +13,7 @@ A local Bluetooth Low Energy (BLE) custom integration for **BM6 12V Battery Moni
 - **Proxy-Offline Presence Guard (`In Box`):** Tracks passive BLE advertisements using monotonic scanner timestamps and monitors BLE proxy availability. If the proxy goes offline, presence freezes (`unavailable`) instead of firing false `Away` transitions. Presence cursors (`last_departed`, `last_returned`, `last_seen`, `last_history_sync`) are persisted across restarts in `.storage/`.
 - **Multi-Week Offline Flash History Backfill (`d15505`):** Automatically retrieves buffered 2-minute flash samples upon real `Away → Home` transitions or Home Assistant downtime (up to the full `uint16` ceiling of `65,535` records / ~70 days of physical NOR flash, with automatic firmware clamping), verifies transfer integrity against the firmware's `fffefe` byte counter, discards partial boundary hours, and imports full completed hours into Home Assistant Long-Term Statistics (`HA 2026.11+` `StatisticMeanType.ARITHMETIC` compatible).
 - **Engine Cranking Analysis & Long-Term Archive (`d15503`):** Performs a lightweight (`0.4 s`) cranking check on every poll and captures the 100 Hz cranking voltage waveform, cranking voltage, cranking duration (`ms`), status (`normal` / `low`), and calibrated timestamp (`TIMESTAMP`). Archives up to **1,460** cranking curves (~2 years at 2 starts/day) in `.storage/` (outside the Recorder DB) and exports JSON snapshots to `/config/www/bm6_pro/` for custom dashboard graphing.
-- **Actionable Battery Health Advisory:** Combines temperature-normalized resting voltage (`25 °C`, `+1.2 mV/°C` OCV compensation) with cranking performance to separate low-charge conditions (`charge_recommended` / `charge_and_retest`) from degraded cranking capacity on an already charged/maintained battery (`battery_degraded`).
+- **4-Level Traffic-Light Battery Advisory & Real `dV/dt` Discharge Detection:** Consolidates charge urgency into a single 4-level traffic light (`ok` Green → `charge_recommended` Yellow → `charge_asap` Red → `damage_risk` Purple) with `+0.05 V` hysteresis, `48 h`/`24 h` time-in-state escalation, proactive `<= 24 h` ETA pre-warning (from 2–7 day standby drift), and an OLS `dV/dt` active discharge detector (`30–60 min` window with `90 min` surface-charge lockout). Cranking CCA degradation (`degraded`) is tracked separately on **Cranking Status**.
 - **Low Recorder Overhead:** Heavy waveform archives and raw history arrays are kept out of Recorder entity state attributes to avoid SQLite write amplification.
 - **Battery Chemistry Profiles:** Supports **Standard Lead-Acid**, **AGM**, **EFB**, **GEL**, **Lithium (LiFePO4)**, and **Custom** voltage curves, with selectable native BM6 SoC or voltage-mapped SoC.
 
@@ -27,14 +27,12 @@ A local Bluetooth Low Energy (BLE) custom integration for **BM6 12V Battery Moni
 | **State of Charge** | `sensor` (`%`) | Primary | Battery SoC (native BM6 algorithm or voltage curve) |
 | **Temperature** | `sensor` (`°C`) | Primary | Battery terminal temperature |
 | **State** | `sensor` (`enum`) | Primary | `charging`, `resting`, `discharging`, `low`, `away`, `unknown` |
-| **Battery Advisory** | `sensor` (`enum`) | Primary | `ok`, `charge_recommended`, `charge_and_retest`, `battery_degraded`, `unknown` |
+| **Battery Advisory** | `sensor` (`enum`) | Primary | 4-level traffic light: `ok` (Green), `charge_recommended` (Yellow), `charge_asap` (Red), `damage_risk` (Purple), `unknown` |
 | **Cranking Voltage** | `sensor` (`V`) | Primary | Latest cranking voltage dip, with pre-crank drop and 100 Hz waveform attributes |
 | **Cranking Duration** | `sensor` (`ms`) | Primary | Starter cranking duration for native HA history and LTS trends |
-| **Cranking Status** | `sensor` (`enum`) | Primary | `normal`, `low`, `unknown` |
+| **Cranking Status** | `sensor` (`enum`) | Primary | `normal`, `low`, `degraded` (weak cranking despite charged battery), `unknown` |
 | **Last Cranking** | `sensor` (`timestamp`) | Primary | Exact date/time and live relative age of the latest cranking event |
-| **In Box** | `binary_sensor` (`presence`) | Primary | Vehicle presence within BLE range (freezes `unavailable` if proxy is offline) |
-| **Sulfation Risk** | `binary_sensor` (`problem`) | Primary | `ON` when strictly resting `25 °C`-normalized voltage drops below profile threshold |
-| **Charge Recommended** | `binary_sensor` (`problem`) | Primary | Actionable alert (`ON` for `charge_recommended` / `charge_and_retest`, `OFF` for `battery_degraded`) |
+| **Presence** | `binary_sensor` (`presence`) | Primary | Vehicle BLE presence within range (freezes `unavailable` if proxy is offline; keeps `{mac}_in_box` unique_id) |
 | **Compensated Voltage (25°C)** | `sensor` (`V`) | Diagnostic | Temperature-normalized resting voltage |
 | **BLE Signal (RSSI)** | `sensor` (`dBm`) | Diagnostic | Passive BLE signal strength |
 | **Sync Now** | `button` | Diagnostic | Triggers an immediate serialized BLE poll (`80` history records + cranking + live) |

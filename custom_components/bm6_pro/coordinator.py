@@ -51,11 +51,16 @@ from .bm6_protocol import (
     async_poll_bm6,
 )
 from .const import (
-    ADVISORY_BATTERY_DEGRADED,
-    ADVISORY_CHARGE_AND_RETEST,
+    ADVISORY_CHARGE_ASAP,
     ADVISORY_CHARGE_RECOMMENDED,
+    ADVISORY_DAMAGE_RISK,
+    ADVISORY_HYSTERESIS_V,
     ADVISORY_OK,
+    ADVISORY_PROACTIVE_RED_ETA_H,
+    ADVISORY_PROACTIVE_YELLOW_ETA_H,
+    ADVISORY_RED_TO_PURPLE_HOURS,
     ADVISORY_UNKNOWN,
+    ADVISORY_YELLOW_TO_RED_HOURS,
     BATTERY_PROFILES,
     BATTERY_TYPE_CUSTOM,
     CONF_AWAY_TIMEOUT,
@@ -81,7 +86,19 @@ from .const import (
     DEFAULT_RAW_HISTORY_DUMP,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SOC_MODE,
+    DISCHARGE_FAST_MIN_DROP_V,
+    DISCHARGE_FAST_MIN_SAMPLES,
+    DISCHARGE_FAST_MIN_SPAN_S,
+    DISCHARGE_FAST_SLOPE_V_PER_H,
+    DISCHARGE_FAST_WINDOW_S,
+    DISCHARGE_POST_CHARGE_LOCKOUT_S,
     DOMAIN,
+    DRIFT_SLOW_BUCKET_S,
+    DRIFT_SLOW_MAX_SLOPE_V_PER_H,
+    DRIFT_SLOW_MIN_DROP_V,
+    DRIFT_SLOW_MIN_SAMPLES,
+    DRIFT_SLOW_MIN_SPAN_S,
+    DRIFT_SLOW_WINDOW_S,
     EVENT_CRANKING_RECORDED,
     HISTORY_MANUAL_BUTTON_RECORDS,
     HISTORY_MAX_RETRIES,
@@ -131,6 +148,23 @@ def _parse_iso_dt(value: Any) -> datetime | None:
         return datetime.fromisoformat(value)
     except ValueError:
         return None
+
+
+def _compute_ols_slope_v_per_h(samples: list[tuple[float, float]]) -> float | None:
+    """Compute Ordinary Least Squares slope in V/hour for (epoch_s, voltage) pairs."""
+    n = len(samples)
+    if n < 2:
+        return None
+    t0 = samples[0][0]
+    xs = [(t - t0) / 3600.0 for t, _ in samples]
+    ys = [v for _, v in samples]
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    denom = sum((x - mean_x) ** 2 for x in xs)
+    if denom <= 1e-9:
+        return None
+    num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    return num / denom
 
 
 class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
@@ -227,6 +261,22 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._unsub_initial_bg: Any = None
         self._unsub_stop: Any = None
 
+        # Dual-horizon voltage analytics (fast dV/dt discharging + slow standby drift + traffic-light timers)
+        self._fast_resting_samples: list[tuple[float, float]] = []
+        self._slow_resting_samples: list[tuple[float, float]] = []
+        self.last_charging_end: datetime | None = None
+        self.yellow_since: datetime | None = None
+        self.red_since: datetime | None = None
+        self.current_advisory: str = ADVISORY_UNKNOWN
+        self.current_advisory_reasons: list[str] = []
+        self.is_active_discharging: bool = False
+        self.post_charge_lockout: bool = False
+        self.fast_slope_v_per_h: float | None = None
+        self.slow_slope_v_per_h: float | None = None
+        self.daily_drift_v: float | None = None
+        self.estimated_hours_to_charge: float | None = None
+        self.estimated_hours_to_damage: float | None = None
+
         self._mac_slug = self.mac.lower().replace(":", "_")
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}_{self._mac_slug}"
@@ -236,7 +286,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         super().__init__(
             hass,
             _LOGGER,
-            name=f"{DOMAIN}_{self.mac}",
+            name=self.log_label,
             update_interval=timedelta(seconds=scan_interval),
         )
 
@@ -317,6 +367,20 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     self.last_raw_dump.isoformat() if self.last_raw_dump else None
                 ),
             },
+            "analytics": {
+                "last_charging_end": (
+                    self.last_charging_end.isoformat() if self.last_charging_end else None
+                ),
+                "yellow_since": self.yellow_since.isoformat() if self.yellow_since else None,
+                "red_since": self.red_since.isoformat() if self.red_since else None,
+                "current_advisory": self.current_advisory,
+                "fast_resting_samples": [
+                    [round(ts, 1), round(v, 3)] for ts, v in self._fast_resting_samples[-32:]
+                ],
+                "slow_resting_samples": [
+                    [round(ts, 1), round(v, 3)] for ts, v in self._slow_resting_samples[-175:]
+                ],
+            },
             "last_cranking": self.last_cranking.to_storage_dict() if self.last_cranking else None,
             "cranking_archive": self.cranking_archive,
         }
@@ -358,6 +422,39 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             restored = CrankingData.from_storage_dict(raw_last)
             if restored is not None:
                 self.last_cranking = restored
+
+        raw_analytics = stored.get("analytics")
+        if isinstance(raw_analytics, dict):
+            if self.last_charging_end is None:
+                self.last_charging_end = _parse_iso_dt(raw_analytics.get("last_charging_end"))
+            if self.yellow_since is None:
+                self.yellow_since = _parse_iso_dt(raw_analytics.get("yellow_since"))
+            if self.red_since is None:
+                self.red_since = _parse_iso_dt(raw_analytics.get("red_since"))
+            saved_adv = raw_analytics.get("current_advisory")
+            if self.current_advisory == ADVISORY_UNKNOWN and saved_adv in (
+                ADVISORY_OK,
+                ADVISORY_CHARGE_RECOMMENDED,
+                ADVISORY_CHARGE_ASAP,
+                ADVISORY_DAMAGE_RISK,
+            ):
+                self.current_advisory = saved_adv
+            if not self._fast_resting_samples and isinstance(
+                raw_analytics.get("fast_resting_samples"), list
+            ):
+                self._fast_resting_samples = [
+                    (float(pair[0]), float(pair[1]))
+                    for pair in raw_analytics["fast_resting_samples"]
+                    if isinstance(pair, list) and len(pair) == 2
+                ][-32:]
+            if not self._slow_resting_samples and isinstance(
+                raw_analytics.get("slow_resting_samples"), list
+            ):
+                self._slow_resting_samples = [
+                    (float(pair[0]), float(pair[1]))
+                    for pair in raw_analytics["slow_resting_samples"]
+                    if isinstance(pair, list) and len(pair) == 2
+                ][-175:]
 
     async def _on_ha_stop(self, _event: Any) -> None:
         """Persist fresh last_seen before Home Assistant shuts down or restarts."""
@@ -680,6 +777,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         """Centralize Away -> Home transition so history and cranking are always scheduled."""
         self.is_in_box = True
         self.last_returned = now
+        self._fast_resting_samples.clear()
+        self._slow_resting_samples.clear()
+        self.is_active_discharging = False
+        self.fast_slope_v_per_h = None
+        self.slow_slope_v_per_h = None
+        self.daily_drift_v = None
         self._pending_cranking_check = True
         self._pending_history_force = False
         self._pending_history_import = True
@@ -970,6 +1073,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._last_seen_monotonic = time.monotonic()
             self.is_in_box = True
             self.last_valid_telemetry = telemetry
+            self._update_voltage_analytics(self.last_poll_success)
 
             if telemetry.cranking is not None:
                 self.last_cranking = telemetry.cranking
@@ -1296,19 +1400,31 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         return len(v_stats), skipped_existing
 
     def _get_profile(self) -> dict[str, Any]:
-        """Return active chemistry voltage thresholds."""
+        """Return active chemistry voltage thresholds (Green/Yellow/Red/Purple)."""
         if self.battery_type == BATTERY_TYPE_CUSTOM:
             v100 = self.custom_v_100
             v0 = self.custom_v_0
-            sulf = round(v0 + (v100 - v0) * 0.45, 2)
+            span = max(0.2, v100 - v0)
             return {
                 "v100": v100,
                 "v0": v0,
-                "sulfation": sulf,
+                "charge": round(v0 + span * 0.55, 2),
+                "asap": round(v0 + span * 0.38, 2),
+                "damage": round(v0 + span * 0.22, 2),
                 "charging": round(v100 + 0.35, 2),
                 "temp_comp": True,
+                "sulfates": True,
             }
         return BATTERY_PROFILES.get(self.battery_type, BATTERY_PROFILES[DEFAULT_BATTERY_TYPE])
+
+    def get_advisory_thresholds(self) -> dict[str, float]:
+        """Return 25 °C resting OCV thresholds for Yellow/Red/Purple advisory levels."""
+        prof = self._get_profile()
+        return {
+            "charge": float(prof["charge"]),
+            "asap": float(prof["asap"]),
+            "damage": float(prof["damage"]),
+        }
 
     def get_effective_soc(self) -> int | None:
         """Return either native BM6 algorithm SoC or direct voltage-curve SoC."""
@@ -1335,74 +1451,238 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             return t.voltage
         return round(t.voltage - OCV_TEMP_COEFF_V_PER_C * (t.temperature - 25.0), 2)
 
-    def get_sulfation_threshold(self) -> float:
-        """Return sulfation/undervoltage threshold for selected battery chemistry."""
-        return float(self._get_profile()["sulfation"])
+    def _update_voltage_analytics(self, now: datetime) -> None:
+        """Update fast dV/dt discharge detector, slow standby drift, and 4-level traffic-light advisory.
 
-    def is_sulfation_risk(self) -> bool:
-        """True if vehicle is in range, strictly resting (not charging), and OCV is below threshold."""
-        if not self.scanner_online or not self.is_in_box or self.last_valid_telemetry is None:
-            return False
-        if self.compute_battery_state() == "charging":
-            return False
-        if self.last_valid_telemetry.charging_flag != 0x00:
-            return False
-        v25 = self.get_compensated_voltage()
-        if v25 is None:
-            return False
-        return v25 < self.get_sulfation_threshold()
-
-    def compute_battery_advisory(self) -> tuple[str, list[str]]:
-        """Evaluate combined resting voltage + cranking health into an actionable advisory.
-
-        Separates low-charge conditions (where attaching a charger is the right first action)
-        from weak cranking despite a fully charged / maintained battery (high internal resistance).
+        Called once per valid live BLE poll so state transitions, hysteresis and persistent
+        Yellow/Red timers evolve deterministically without mutating on UI reads.
         """
         t = self.last_valid_telemetry
-        if not self.scanner_online or t is None:
-            return ADVISORY_UNKNOWN, []
+        if t is None:
+            return
 
         prof = self._get_profile()
-        is_charging = t.charging_flag == 0x02 or t.voltage >= float(prof["charging"])
         v25 = self.get_compensated_voltage()
-        thresh = self.get_sulfation_threshold()
-        low_ocv = (not is_charging) and (v25 is not None) and (v25 < thresh)
+        if v25 is None:
+            return
 
-        c = self.last_cranking
-        weak_crank = c is not None and (c.status == "low" or c.cranking_voltage < 9.6)
+        v100 = float(prof["v100"])
+        charge_th = float(prof["charge"])
+        asap_th = float(prof["asap"])
+        damage_th = float(prof["damage"])
+        is_charging = t.charging_flag == 0x02 or t.voltage >= float(prof["charging"])
+        now_ts = dt_util.as_utc(now).timestamp()
 
+        if is_charging:
+            self.last_charging_end = now
+            self._fast_resting_samples.clear()
+            self._slow_resting_samples.clear()
+            self.is_active_discharging = False
+            self.post_charge_lockout = True
+            self.fast_slope_v_per_h = None
+            self.slow_slope_v_per_h = None
+            self.daily_drift_v = None
+            self.estimated_hours_to_charge = None
+            self.estimated_hours_to_damage = None
+            self.yellow_since = None
+            self.red_since = None
+            self.current_advisory = ADVISORY_OK
+            self.current_advisory_reasons = ["charging_active"]
+            return
+
+        # 1. Surface-charge relaxation guard (90 min after charging OR while v25 > v100)
+        in_post_charge_time = (
+            self.last_charging_end is not None
+            and (now - self.last_charging_end).total_seconds() < DISCHARGE_POST_CHARGE_LOCKOUT_S
+        )
+        self.post_charge_lockout = in_post_charge_time or (v25 > v100)
+
+        # 2. Fast OLS window (30-60 min resting samples for active Discharging detection)
+        self._fast_resting_samples.append((now_ts, v25))
+        fast_cutoff = now_ts - DISCHARGE_FAST_WINDOW_S
+        self._fast_resting_samples = [
+            (ts, v) for ts, v in self._fast_resting_samples if ts >= fast_cutoff
+        ]
+
+        fast_slope: float | None = None
+        active_discharging = False
+        if len(self._fast_resting_samples) >= DISCHARGE_FAST_MIN_SAMPLES:
+            span_s = self._fast_resting_samples[-1][0] - self._fast_resting_samples[0][0]
+            if span_s >= DISCHARGE_FAST_MIN_SPAN_S:
+                raw_slope = _compute_ols_slope_v_per_h(self._fast_resting_samples)
+                if raw_slope is not None:
+                    fast_slope = round(raw_slope, 4)
+                    v_first = self._fast_resting_samples[0][1]
+                    v_last = self._fast_resting_samples[-1][1]
+                    v_min = min(v for _, v in self._fast_resting_samples)
+                    net_drop = round(v_last - v_first, 3)
+                    no_rebound = v_last <= (v_min + 0.011)
+                    # Allow bypass of 90-min post-charge lockout only if voltage already dropped below Red threshold
+                    lockout_active = self.post_charge_lockout and (v25 >= asap_th)
+                    if (
+                        not lockout_active
+                        and raw_slope <= DISCHARGE_FAST_SLOPE_V_PER_H
+                        and net_drop <= DISCHARGE_FAST_MIN_DROP_V
+                        and no_rebound
+                    ):
+                        active_discharging = True
+
+        self.fast_slope_v_per_h = fast_slope
+        self.is_active_discharging = active_discharging
+
+        # 3. Slow standby drift window (hourly resting samples over 2-7 days, excluded during lockout)
+        if not self.post_charge_lockout:
+            if (
+                not self._slow_resting_samples
+                or (now_ts - self._slow_resting_samples[-1][0]) >= DRIFT_SLOW_BUCKET_S
+            ):
+                self._slow_resting_samples.append((now_ts, v25))
+            slow_cutoff = now_ts - DRIFT_SLOW_WINDOW_S
+            self._slow_resting_samples = [
+                (ts, v) for ts, v in self._slow_resting_samples if ts >= slow_cutoff
+            ]
+
+        slow_slope: float | None = None
+        daily_drift: float | None = None
+        if len(self._slow_resting_samples) >= DRIFT_SLOW_MIN_SAMPLES:
+            slow_span_s = self._slow_resting_samples[-1][0] - self._slow_resting_samples[0][0]
+            if slow_span_s >= DRIFT_SLOW_MIN_SPAN_S:
+                raw_slow = _compute_ols_slope_v_per_h(self._slow_resting_samples)
+                net_slow_drop = round(
+                    self._slow_resting_samples[-1][1] - self._slow_resting_samples[0][1], 3
+                )
+                if (
+                    raw_slow is not None
+                    and raw_slow <= DRIFT_SLOW_MAX_SLOPE_V_PER_H
+                    and net_slow_drop <= DRIFT_SLOW_MIN_DROP_V
+                ):
+                    slow_slope = round(raw_slow, 5)
+                    daily_drift = round(raw_slow * 24.0, 3)
+
+        self.slow_slope_v_per_h = slow_slope
+        self.daily_drift_v = daily_drift
+
+        # 4. Estimate hours to Yellow (charge_th) and Purple (damage_th)
+        eta_slope: float | None = None
+        if active_discharging and fast_slope is not None and fast_slope < 0:
+            eta_slope = fast_slope
+        elif slow_slope is not None and slow_slope < 0:
+            eta_slope = slow_slope
+
+        eta_to_charge: float | None = None
+        eta_to_damage: float | None = None
+        if eta_slope is not None and abs(eta_slope) > 1e-6:
+            if v25 > charge_th:
+                eta_to_charge = round((v25 - charge_th) / abs(eta_slope), 1)
+            if v25 > damage_th:
+                eta_to_damage = round((v25 - damage_th) / abs(eta_slope), 1)
+
+        self.estimated_hours_to_charge = eta_to_charge
+        self.estimated_hours_to_damage = eta_to_damage
+
+        # 5. 4-level traffic-light evaluation with +0.05 V recovery hysteresis
+        rank_by_adv = {
+            ADVISORY_OK: 0,
+            ADVISORY_CHARGE_RECOMMENDED: 1,
+            ADVISORY_CHARGE_ASAP: 2,
+            ADVISORY_DAMAGE_RISK: 3,
+        }
+        adv_by_rank = {v: k for k, v in rank_by_adv.items()}
+        prev_rank = rank_by_adv.get(self.current_advisory, 0)
+
+        rank = 0
         reasons: list[str] = []
-        if low_ocv and weak_crank:
-            reasons.extend(["low_resting_voltage", "weak_cranking"])
-            return ADVISORY_CHARGE_AND_RETEST, reasons
-        if low_ocv:
+
+        if v25 < damage_th or (prev_rank >= 3 and v25 < damage_th + ADVISORY_HYSTERESIS_V):
+            rank = 3
+            reasons.append("critical_resting_voltage")
+        elif v25 < asap_th or (prev_rank >= 2 and v25 < asap_th + ADVISORY_HYSTERESIS_V):
+            rank = 2
+            reasons.append("very_low_resting_voltage")
+        elif v25 < charge_th or (prev_rank >= 1 and v25 < charge_th + ADVISORY_HYSTERESIS_V):
+            rank = 1
             reasons.append("low_resting_voltage")
-            return ADVISORY_CHARGE_RECOMMENDED, reasons
-        if weak_crank:
-            well_charged = (
-                is_charging
-                or (self.get_effective_soc() or 0) >= 90
-                or (v25 is not None and v25 >= thresh + 0.15)
+
+        # 6. Proactive ETA pre-warning (12h Red on active discharge, 24h Yellow on fast or slow drift)
+        if active_discharging:
+            if eta_to_damage is not None and eta_to_damage <= ADVISORY_PROACTIVE_RED_ETA_H:
+                if rank < 2:
+                    rank = 2
+                reasons.append("active_discharge_eta_under_12h")
+            elif eta_to_charge is not None and eta_to_charge <= ADVISORY_PROACTIVE_YELLOW_ETA_H:
+                if rank < 1:
+                    rank = 1
+                reasons.append("active_discharge_eta_under_24h")
+        elif slow_slope is not None and eta_to_charge is not None and eta_to_charge <= ADVISORY_PROACTIVE_YELLOW_ETA_H:
+            if rank < 1:
+                rank = 1
+            reasons.append("projected_charge_within_24h")
+
+        # 7. Persistent time-in-state escalation (48 h Yellow -> Red, 24 h Red -> Purple)
+        if rank >= 1:
+            if self.yellow_since is None:
+                self.yellow_since = now
+            yellow_hours = (now - self.yellow_since).total_seconds() / 3600.0
+            if yellow_hours >= ADVISORY_YELLOW_TO_RED_HOURS and rank < 2:
+                rank = 2
+                reasons.append("prolonged_low_charge_48h")
+        else:
+            self.yellow_since = None
+            self.red_since = None
+
+        if rank >= 2:
+            if self.red_since is None:
+                self.red_since = now
+            red_hours = (now - self.red_since).total_seconds() / 3600.0
+            if red_hours >= ADVISORY_RED_TO_PURPLE_HOURS and rank < 3:
+                rank = 3
+                reasons.append("prolonged_critical_low_24h")
+        else:
+            self.red_since = None
+
+        if rank >= 3:
+            reasons.append(
+                "sulfation_damage_risk"
+                if prof.get("sulfates", True)
+                else "deep_discharge_damage_risk"
             )
-            if well_charged:
-                reasons.append("weak_cranking_despite_charged")
-                return ADVISORY_BATTERY_DEGRADED, reasons
-            reasons.extend(["borderline_resting_voltage", "weak_cranking"])
-            return ADVISORY_CHARGE_AND_RETEST, reasons
 
-        return ADVISORY_OK, reasons
+        self.current_advisory = adv_by_rank[rank]
+        self.current_advisory_reasons = reasons
 
-    def is_charge_recommended(self) -> bool:
-        """True when attaching a battery charger is the recommended immediate action.
+    def compute_battery_advisory(self) -> tuple[str, list[str]]:
+        """Return the 4-level traffic-light charge/damage advisory and reason tags."""
+        if not self.scanner_online or self.last_valid_telemetry is None:
+            return ADVISORY_UNKNOWN, []
+        if self.current_advisory == ADVISORY_UNKNOWN:
+            self._update_voltage_analytics(self.last_poll_success or dt_util.utcnow())
+        return self.current_advisory, list(self.current_advisory_reasons)
 
-        Designed to drive a simple garage status indicator (e.g. Red LED) without
-        staying stuck ON for an already-maintained battery with degraded CCA.
+    def compute_cranking_status(self) -> str:
+        """Evaluate engine cranking health separately from the charge traffic light.
+
+        Returns `degraded` when cranking is weak despite a well-charged battery (high internal
+        resistance / degraded CCA), `low` when weak on a discharged/uncertain battery, or `normal`.
         """
-        advisory, _ = self.compute_battery_advisory()
-        return advisory in (ADVISORY_CHARGE_RECOMMENDED, ADVISORY_CHARGE_AND_RETEST)
+        c = self.last_cranking
+        if c is None:
+            return "unknown"
+        weak_crank = (c.status == "low") or (c.cranking_voltage < 9.6)
+        if not weak_crank:
+            return "normal"
+
+        prof = self._get_profile()
+        charge_th = float(prof["charge"])
+        well_charged_at_crank = (
+            (c.resting_soc is not None and c.resting_soc >= 90)
+            or (c.pre_crank_voltage is not None and c.pre_crank_voltage >= charge_th + 0.15)
+        )
+        if well_charged_at_crank:
+            return "degraded"
+        return "low"
 
     def compute_battery_state(self) -> str:
-        """Compute normalized battery state key."""
+        """Compute normalized battery operating state using real dV/dt for `discharging`."""
         if not self.is_in_box:
             return "away"
         if self.last_valid_telemetry is None:
@@ -1412,11 +1692,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         prof = self._get_profile()
         if t.charging_flag == 0x02 or t.voltage >= float(prof["charging"]):
             return "charging"
-        if t.voltage >= float(prof["sulfation"]):
-            return "resting"
-        if t.voltage >= float(prof["v0"]) + 0.20:
+        if self.is_active_discharging:
             return "discharging"
-        return "low"
+        v25 = self.get_compensated_voltage()
+        if v25 is not None and v25 < float(prof["asap"]):
+            return "low"
+        return "resting"
 
     def async_shutdown_listeners(self) -> None:
         """Unsubscribe BLE callbacks and timers."""

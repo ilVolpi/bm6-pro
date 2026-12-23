@@ -26,7 +26,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .bm6_protocol import BM6Telemetry, CrankingData
-from .const import ADVISORY_OPTIONS, DOMAIN, OFFLINE_MODE_UNAVAILABLE
+from .const import ADVISORY_COLORS, ADVISORY_OPTIONS, CRANKING_STATUS_OPTIONS, DOMAIN, OFFLINE_MODE_UNAVAILABLE
 from .coordinator import BM6ProCoordinator
 
 
@@ -220,12 +220,15 @@ class BM6StateSensor(BM6BaseSensor):
             ),
             "last_history_count": self.coordinator.last_history_count,
             "last_history_integrity_ok": stats.integrity_ok if stats else None,
+            "voltage_slope_v_per_h": self.coordinator.fast_slope_v_per_h,
+            "daily_drift_v": self.coordinator.daily_drift_v,
+            "post_charge_lockout": self.coordinator.post_charge_lockout,
             "consecutive_errors": self.coordinator.consecutive_errors,
         }
 
 
 class BM6BatteryAdvisorySensor(BM6BaseSensor):
-    """Combined battery health advisory separating low charge from degraded cranking."""
+    """4-level traffic-light charge/damage urgency advisory (Green/Yellow/Red/Purple)."""
 
     _attr_icon = "mdi:battery-alert-variant-outline"
     _attr_device_class = SensorDeviceClass.ENUM
@@ -248,16 +251,30 @@ class BM6BatteryAdvisorySensor(BM6BaseSensor):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         advisory, reasons = self.coordinator.compute_battery_advisory()
-        c = self.coordinator.last_cranking
+        thresholds = self.coordinator.get_advisory_thresholds()
         return {
             "advisory": advisory,
+            "level_color": ADVISORY_COLORS.get(advisory, "unknown"),
             "reasons": reasons,
-            "charge_recommended": self.coordinator.is_charge_recommended(),
             "compensated_voltage_25c": self.coordinator.get_compensated_voltage(),
-            "threshold_voltage_25c": self.coordinator.get_sulfation_threshold(),
-            "cranking_voltage": c.cranking_voltage if c else None,
-            "cranking_duration_ms": c.cranking_duration_ms if c else None,
-            "cranking_status": c.status if c else None,
+            "charge_threshold_25c": thresholds["charge"],
+            "asap_threshold_25c": thresholds["asap"],
+            "damage_threshold_25c": thresholds["damage"],
+            "yellow_since": (
+                self.coordinator.yellow_since.isoformat()
+                if self.coordinator.yellow_since
+                else None
+            ),
+            "red_since": (
+                self.coordinator.red_since.isoformat()
+                if self.coordinator.red_since
+                else None
+            ),
+            "voltage_slope_v_per_h": self.coordinator.fast_slope_v_per_h,
+            "daily_drift_v": self.coordinator.daily_drift_v,
+            "estimated_hours_to_charge": self.coordinator.estimated_hours_to_charge,
+            "estimated_hours_to_damage": self.coordinator.estimated_hours_to_damage,
+            "post_charge_lockout": self.coordinator.post_charge_lockout,
         }
 
 
@@ -370,10 +387,10 @@ class BM6CrankingDurationSensor(BM6BaseSensor):
 
 
 class BM6CrankingStatusSensor(BM6BaseSensor):
-    """Dedicated cranking status sensor (normal / low) for direct automations."""
+    """Dedicated cranking health sensor (normal / low / degraded) separate from charge advisory."""
 
     _attr_device_class = SensorDeviceClass.ENUM
-    _attr_options = ["normal", "low", "unknown"]
+    _attr_options = CRANKING_STATUS_OPTIONS
     _attr_icon = "mdi:engine"
 
     def __init__(self, coordinator: BM6ProCoordinator) -> None:
@@ -385,11 +402,10 @@ class BM6CrankingStatusSensor(BM6BaseSensor):
 
     @property
     def native_value(self) -> str:
-        if self.coordinator.last_cranking is not None:
-            return self.coordinator.last_cranking.status
-        if self._restored_value in self._attr_options:
+        status = self.coordinator.compute_cranking_status()
+        if status == "unknown" and self._restored_value in self._attr_options:
             return str(self._restored_value)
-        return "unknown"
+        return status
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -397,7 +413,11 @@ class BM6CrankingStatusSensor(BM6BaseSensor):
         if c is None:
             return {}
         return {
+            "raw_cranking_status": c.status,
             "cranking_status_code": c.status_code,
+            "cranking_voltage": c.cranking_voltage,
+            "pre_crank_voltage": c.pre_crank_voltage,
+            "resting_soc": c.resting_soc,
             "cranking_timestamp": c.timestamp.isoformat() if c.timestamp else None,
             "cranking_timestamp_source": c.timestamp_source,
         }

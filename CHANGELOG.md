@@ -2,6 +2,21 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.6.0] - 2026-12-23
+### Breaking Changes
+- **Consolidated Redundant Alerts:** Removed the redundant `Sulfation Risk` and `Charge Recommended` binary sensors (automatically cleaned up from the Entity Registry on startup) and consolidated all charge/sulfation urgency into the single 4-level traffic-light **`Battery Advisory`** sensor.
+- **Separated SoH/Cranking Degradation from Charge Advisory:** Removed `battery_degraded` from `Battery Advisory` and moved it to **`Cranking Status`** (`normal`, `low`, `degraded`, `unknown`) so the traffic light strictly answers *"how urgently does this battery need charging?"* without conflating weak CCA on a charged battery.
+- **Renamed `In Box` Display Name:** Renamed `In Box` to **`Presence`** (`Presenza` in Italian) while preserving the `{mac}_in_box` `unique_id` for full backward compatibility with existing automations and history.
+### Added
+- **4-Level Traffic-Light `Battery Advisory` (Green / Yellow / Red / Purple):**
+  - `ok` (Green) → `charge_recommended` (Yellow) → `charge_asap` (Red, margin before damage) → `damage_risk` (Purple, sulfation for lead-acid / deep discharge for LiFePO4).
+  - Profile-specific dual thresholds (`+0.05 V` recovery hysteresis to prevent border oscillation), persistent time-in-state escalation (`48 h` Yellow → Red, `24 h` Red → Purple in `.storage/`), and proactive pre-warning (`<= 24 h` ETA to Yellow, `<= 12 h` ETA to Purple on active discharge).
+  - Exposes `level_color`, thresholds, `yellow_since`, `red_since`, `voltage_slope_v_per_h`, `daily_drift_v`, `estimated_hours_to_charge`, `estimated_hours_to_damage`, and `post_charge_lockout` as attributes.
+- **True `dV/dt` Active `Discharging` Detector (`coordinator.py`):** Replaced the misleading static-voltage `discharging` state with a real OLS linear-regression slope detector on temperature-compensated resting voltage (`v25`) over a 30–60 minute sliding window (`slope <= -0.06 V/h`, net drop `<= -0.04 V`, no rebound), protected by a 90-minute post-charge surface-charge lockout (`v25 > v100` guard) and paired with a 2–7 day hourly standby drift estimator.
+### Improved
+- **Cleaner Debug Logs:** Set `DataUpdateCoordinator(name=self.log_label)` so Home Assistant's internal `Finished fetching ...` debug line also displays `Friendly Name (MAC)`.
+- **Protocol Docs (`docs/PROTOCOL.md`):** Documented the transient `fefefe` / `fffefe00000c` probe response observed during live 2-minute flash writes.
+
 ## [0.5.1] - 2026-12-23
 ### Added
 - **Opt-In Raw Flash History Archive (`coordinator.py`, `bm6_protocol.py`, `config_flow.py`, `services.yaml`):** Added optional per-vehicle setting (`raw_history_dump`, default `false`) and per-call `save_raw_dump` flag on `bm6_pro.sync_now` to archive verified decrypted `d15505` hex payloads as immutable `.json.gz` snapshots under `/config/bm6_pro_dumps/<mac>/` (kept outside `/www/` for privacy). When enabled, also triggers a 14-day periodic incremental snapshot for long-parked vehicles so continuous archives exceed the ~70-day NOR flash ring buffer.

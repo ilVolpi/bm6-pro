@@ -10,7 +10,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.loader import async_get_integration
 
 from .const import (
@@ -178,6 +178,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     domain_data[entry.entry_id] = coordinator
     _register_services(hass)
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
+
+    # v0.6.0 migration: remove deprecated redundant binary sensors superseded by 4-level Battery Advisory
+    ent_reg = er.async_get(hass)
+    for deprecated_suffix in ("sulfation_risk", "charge_recommended"):
+        dep_eid = ent_reg.async_get_entity_id(
+            "binary_sensor", DOMAIN, f"{coordinator.mac}_{deprecated_suffix}"
+        )
+        if dep_eid:
+            ent_reg.async_remove(dep_eid)
+            _LOGGER.info(
+                "%s: removed deprecated entity %s (consolidated into Battery Advisory)",
+                coordinator.log_label,
+                dep_eid,
+            )
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _LOGGER.info(

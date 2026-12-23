@@ -114,5 +114,7 @@ d1 55 07 [TS] [TT] [CHG] [SOC] [VV_H] [VV_L] 00 00 00 00 02 [XX] [YY]
    - Always `0x00000000` in Android captures. Unverified whether they accept a start offset / pagination cursor or are unused/reserved.
 3. **Device Flag (`d15501` byte 6) & Trailing Bytes of `d15507` (bytes `14..15`):**
    - Observed `device_flag = 0x01` on 3 units and `0x02` on 1 unit; `d15507` ends in `020000` on some units and `02ffff` on others (independent of `device_flag`). Meaning (hardware revision, calibration, or alarm flag) is not yet determined.
-4. **Occasional `invalid_words` in Multi-Week History Dumps:**
+4. **Transient Empty-Probe Frame (`fefefe...` + `fffefe00000c`) During Live Flash Write [Observed once]:**
+   - Observed during a back-to-back full-history probe (`count=10`) on a saturated unit (`50,800 -> 50,801` records): the probe received `fefefe0000...` followed by `fffefe00000c` (`12` bytes), while the subsequent `65,535`-record request `80 ms` later succeeded losslessly (`50,801` records, `integrity_ok=True`). Likely caused by concurrent internal flash write/commit during the 2-minute sampling tick.
+5. **Occasional `invalid_words` in Multi-Week History Dumps:**
    - Small counts (`2–16` words out of `13,700–50,700`) fail `5.0 <= V <= 18.0` / `0 <= SoC <= 100`. Likely firmware metadata/event words not yet catalogued.

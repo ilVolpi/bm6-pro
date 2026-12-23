@@ -59,13 +59,7 @@
   "entity": {
     "binary_sensor": {
       "in_box": {
-        "name": "In Box"
-      },
-      "sulfation_risk": {
-        "name": "Pericolo Solfatazione"
-      },
-      "charge_recommended": {
-        "name": "Ricarica Consigliata"
+        "name": "Presenza"
       }
     },
     "button": {
@@ -101,9 +95,9 @@
         "name": "Avviso Batteria",
         "state": {
           "ok": "OK",
-          "charge_recommended": "Mettere in Carica",
-          "charge_and_retest": "Caricare e Rivalutare",
-          "battery_degraded": "Batteria Degradata",
+          "charge_recommended": "Metti in Carica",
+          "charge_asap": "Carica il Prima Possibile",
+          "damage_risk": "Rischio Danno (Solfatazione / Scarica Profonda)",
           "unknown": "Sconosciuto"
         }
       },
@@ -118,6 +112,7 @@
         "state": {
           "normal": "Normale",
           "low": "Basso",
+          "degraded": "Degradata (Avviamento Debole)",
           "unknown": "Sconosciuto"
         }
       },
