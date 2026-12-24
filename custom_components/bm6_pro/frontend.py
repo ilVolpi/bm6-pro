@@ -321,7 +321,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, and cranking data for all BM6 vehicles."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.2"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.3"))
     connection.send_result(
         msg["id"],
         {
@@ -379,25 +379,53 @@ async def ws_bm6_history(
     if not is_live and data_ts is not None:
         cutoff_ms = int(dt_util.as_utc(data_ts).timestamp() * 1000)
 
+    active_gaps: list[dict[str, Any]] = []
+    for raw_g in coord.unfilled_gaps:
+        try:
+            gs = dt_util.as_utc(datetime.fromisoformat(str(raw_g["start"])))
+            ge = dt_util.as_utc(datetime.fromisoformat(str(raw_g["end"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        gs_ms = int(gs.timestamp() * 1000)
+        ge_ms = int(ge.timestamp() * 1000)
+        if ge_ms <= window_start_ms or gs_ms >= window_end_ms:
+            continue
+        active_gaps.append(
+            {
+                "start_ms": max(gs_ms, window_start_ms),
+                "end_ms": min(ge_ms, window_end_ms),
+                "raw_start_ms": gs_ms,
+                "raw_end_ms": ge_ms,
+                "reason": str(raw_g.get("reason", "unknown")),
+            }
+        )
+
+    period_used = primary_period
+    period_ms = 300_000 if period_used == "5minute" else 3_600_000
+
     if not voltage_eid:
         connection.send_result(
             msg["id"],
             {
                 "mac": mac,
                 "range": range_key,
-                "period": primary_period,
+                "period": period_used,
+                "period_ms": period_ms,
                 "window_start_ms": window_start_ms,
                 "window_end_ms": window_end_ms,
                 "cutoff_ms": cutoff_ms,
                 "is_live": is_live,
                 "stale_reason": stale_reason,
+                "gaps": [
+                    {"start_ms": g["start_ms"], "end_ms": g["end_ms"], "reason": g["reason"]}
+                    for g in active_gaps
+                ],
                 "points": [],
             },
         )
         return
 
     points: list[dict[str, Any]] = []
-    period_used = primary_period
     try:
         recorder = get_recorder_instance(hass)
         raw = await recorder.async_add_executor_job(
@@ -413,6 +441,7 @@ async def ws_bm6_history(
         rows = (raw or {}).get(voltage_eid, [])
         if not rows and fallback_period != primary_period:
             period_used = fallback_period
+            period_ms = 300_000 if period_used == "5minute" else 3_600_000
             raw = await recorder.async_add_executor_job(
                 statistics_during_period,
                 hass,
@@ -431,6 +460,12 @@ async def ws_bm6_history(
             if t_ms is None or mean_v is None:
                 continue
             if cutoff_ms is not None and t_ms > cutoff_ms:
+                continue
+            # Filter synthetic flat hold_last buckets strictly contained inside any unfilled gap
+            if active_gaps and any(
+                t_ms >= g["raw_start_ms"] and (t_ms + period_ms) <= g["raw_end_ms"]
+                for g in active_gaps
+            ):
                 continue
             min_v = row.get("min", mean_v)
             max_v = row.get("max", mean_v)
@@ -451,11 +486,16 @@ async def ws_bm6_history(
             "mac": mac,
             "range": range_key,
             "period": period_used,
+            "period_ms": period_ms,
             "window_start_ms": window_start_ms,
             "window_end_ms": window_end_ms,
             "cutoff_ms": cutoff_ms,
             "is_live": is_live,
             "stale_reason": stale_reason,
+            "gaps": [
+                {"start_ms": g["start_ms"], "end_ms": g["end_ms"], "reason": g["reason"]}
+                for g in active_gaps
+            ],
             "points": points,
         },
     )

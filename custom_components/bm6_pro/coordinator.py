@@ -115,6 +115,9 @@ from .const import (
     SHARED_BLE_SEMAPHORE_KEY,
     SOC_MODE_VOLTAGE,
     STORAGE_VERSION,
+    UNFILLED_GAP_MAX_ENTRIES,
+    UNFILLED_GAP_MIN_SECONDS,
+    UNFILLED_GAP_RETENTION_DAYS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -231,6 +234,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.last_valid_telemetry: BM6Telemetry | None = None
         self.last_cranking: CrankingData | None = None
         self.cranking_archive: list[dict[str, Any]] = []
+        self.unfilled_gaps: list[dict[str, Any]] = []
         self.last_poll_success: datetime | None = None
         self.last_history_sync: datetime | None = None
         self.last_raw_dump: datetime | None = None
@@ -398,6 +402,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     [round(ts, 1), round(v, 3)] for ts, v in self._slow_resting_samples[-175:]
                 ],
             },
+            "unfilled_gaps": self.unfilled_gaps,
             "last_cranking": self.last_cranking.to_storage_dict() if self.last_cranking else None,
             "cranking_archive": self.cranking_archive,
         }
@@ -454,6 +459,29 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             restored = CrankingData.from_storage_dict(raw_last)
             if restored is not None:
                 self.last_cranking = restored
+
+        raw_gaps = stored.get("unfilled_gaps")
+        if isinstance(raw_gaps, list) and not self.unfilled_gaps:
+            cutoff = dt_util.utcnow() - timedelta(days=UNFILLED_GAP_RETENTION_DAYS)
+            cleaned_gaps: list[dict[str, Any]] = []
+            for item in raw_gaps:
+                if not isinstance(item, dict):
+                    continue
+                gs = _parse_iso_dt(item.get("start"))
+                ge = _parse_iso_dt(item.get("end"))
+                if gs is None or ge is None:
+                    continue
+                gs_u = dt_util.as_utc(gs)
+                ge_u = dt_util.as_utc(ge)
+                if ge_u > cutoff and (ge_u - gs_u).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                    cleaned_gaps.append(
+                        {
+                            "start": gs_u.isoformat(),
+                            "end": ge_u.isoformat(),
+                            "reason": str(item.get("reason", "unknown")),
+                        }
+                    )
+            self.unfilled_gaps = cleaned_gaps[-UNFILLED_GAP_MAX_ENTRIES:]
 
         raw_analytics = stored.get("analytics")
         if isinstance(raw_analytics, dict):
@@ -564,6 +592,82 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         """Compute records needed to cover a real absence/downtime plus 1h boundary margin."""
         needed = math.ceil(gap_seconds / HISTORY_STEP_SECONDS) + 35
         return max(10, min(HISTORY_RETURN_MAX_RECORDS, needed))
+
+    def _record_unfilled_gap(
+        self, start: datetime, end: datetime, reason: str
+    ) -> bool:
+        """Record an absence/reset window not covered by flash backfill (merged & pruned)."""
+        gs = dt_util.as_utc(start)
+        ge = dt_util.as_utc(end)
+        if (ge - gs).total_seconds() < UNFILLED_GAP_MIN_SECONDS:
+            return False
+
+        cutoff = dt_util.utcnow() - timedelta(days=UNFILLED_GAP_RETENTION_DAYS)
+        intervals: list[tuple[datetime, datetime, str]] = []
+        for item in self.unfilled_gaps:
+            s0 = _parse_iso_dt(item.get("start"))
+            e0 = _parse_iso_dt(item.get("end"))
+            if s0 is None or e0 is None:
+                continue
+            s0_u, e0_u = dt_util.as_utc(s0), dt_util.as_utc(e0)
+            if e0_u > cutoff and (e0_u - s0_u).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                intervals.append((s0_u, e0_u, str(item.get("reason", "unknown"))))
+        intervals.append((gs, ge, reason))
+        intervals.sort(key=lambda x: x[0])
+
+        merged: list[tuple[datetime, datetime, str]] = []
+        for cur_s, cur_e, cur_r in intervals:
+            if not merged:
+                merged.append((cur_s, cur_e, cur_r))
+                continue
+            prev_s, prev_e, prev_r = merged[-1]
+            if cur_s <= prev_e + timedelta(minutes=5):
+                merged[-1] = (prev_s, max(prev_e, cur_e), cur_r if cur_e >= prev_e else prev_r)
+            else:
+                merged.append((cur_s, cur_e, cur_r))
+
+        self.unfilled_gaps = [
+            {"start": s.isoformat(), "end": e.isoformat(), "reason": r}
+            for s, e, r in merged[-UNFILLED_GAP_MAX_ENTRIES:]
+        ]
+        return True
+
+    def _resolve_unfilled_gaps_with_range(
+        self, covered_start: datetime, covered_end: datetime
+    ) -> bool:
+        """Trim or remove stored unfilled gaps now covered by verified imported flash history."""
+        if not self.unfilled_gaps:
+            return False
+        cs = dt_util.as_utc(covered_start)
+        ce = dt_util.as_utc(covered_end)
+        if ce <= cs:
+            return False
+
+        updated: list[dict[str, Any]] = []
+        changed = False
+        for item in self.unfilled_gaps:
+            s0 = _parse_iso_dt(item.get("start"))
+            e0 = _parse_iso_dt(item.get("end"))
+            if s0 is None or e0 is None:
+                changed = True
+                continue
+            gs, ge = dt_util.as_utc(s0), dt_util.as_utc(e0)
+            r = str(item.get("reason", "unknown"))
+            # No overlap
+            if ce <= gs or cs >= ge:
+                updated.append({"start": gs.isoformat(), "end": ge.isoformat(), "reason": r})
+                continue
+            changed = True
+            # Left remainder
+            if gs < cs and (cs - gs).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                updated.append({"start": gs.isoformat(), "end": cs.isoformat(), "reason": r})
+            # Right remainder
+            if ce < ge and (ge - ce).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                updated.append({"start": ce.isoformat(), "end": ge.isoformat(), "reason": r})
+
+        if changed:
+            self.unfilled_gaps = updated[-UNFILLED_GAP_MAX_ENTRIES:]
+        return changed
 
     def schedule_initial_background_sync(self) -> None:
         """Schedule non-blocking initial live sync; only request history if a real gap occurred."""
@@ -846,6 +950,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self._pending_history_window_start = None
                 self._pending_history_overwrite = False
             self._pending_history_seq += 1
+        else:
+            cursor = self.last_departed or self.last_poll_success or self.last_seen
+            if cursor is not None:
+                self._record_unfilled_gap(cursor, now, "history_sync_disabled")
 
         _LOGGER.info(
             "%s (%s) returned in range (rssi=%s dBm, source=%s): scheduling refresh (history=%d, cranking_check=True)",
@@ -1180,6 +1288,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             "%s: flash history integrity failed — skipping Recorder import",
                             self.log_label,
                         )
+                        if is_auto_backfill and history_window_start is not None:
+                            if self._record_unfilled_gap(
+                                history_window_start,
+                                self.last_poll_success,
+                                "history_integrity_failed",
+                            ):
+                                await self.async_persist_state()
                         self._pending_history_records = 0
                         self._pending_history_force = False
                         self._pending_history_import = True
@@ -1202,11 +1317,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 if telemetry.history:
                     self.last_history_sync = self.last_poll_success
                     self.last_history_count = len(telemetry.history)
+                    oldest_sample_ts = dt_util.as_utc(telemetry.history[0].timestamp)
+                    newest_sample_ts = dt_util.as_utc(telemetry.history[-1].timestamp)
+                    gap_state_changed = False
+
                     if should_save_raw and telemetry.raw_history_hex:
                         await self._async_save_raw_history_dump(
                             telemetry, self.last_poll_success
                         )
-                        await self.async_persist_state()
+                        gap_state_changed = True
                     if should_import_history:
                         try:
                             imported, skipped = await self._async_import_history_to_recorder(
@@ -1216,6 +1335,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             )
                             self.last_imported_hours = imported
                             self.last_skipped_existing_hours = skipped
+                            if imported > 0 and self._resolve_unfilled_gaps_with_range(
+                                oldest_sample_ts, newest_sample_ts
+                            ):
+                                gap_state_changed = True
                         except Exception as err:  # noqa: BLE001
                             self.last_imported_hours = 0
                             self.last_skipped_existing_hours = 0
@@ -1224,10 +1347,32 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                                 self.log_label,
                                 err,
                             )
-                        await self.async_persist_state()
+                        gap_state_changed = True
                     else:
                         self.last_imported_hours = 0
                         self.last_skipped_existing_hours = 0
+
+                    # Detect flash reset / power-cycle / frozen BM6 leaving an uncovered absence gap
+                    if is_auto_backfill and history_window_start is not None:
+                        ws_utc = dt_util.as_utc(history_window_start)
+                        uncovered_end = min(oldest_sample_ts, self.last_poll_success)
+                        uncovered_s = (uncovered_end - ws_utc).total_seconds()
+                        if uncovered_s >= UNFILLED_GAP_MIN_SECONDS:
+                            if self._record_unfilled_gap(
+                                ws_utc, uncovered_end, "flash_reset_or_truncated"
+                            ):
+                                gap_state_changed = True
+                            _LOGGER.warning(
+                                "%s: flash history did not cover %.1fh of absence (%s -> %s; oldest flash sample=%s) — possible BM6 reset/freeze or power disconnect; marking as data gap",
+                                self.log_label,
+                                uncovered_s / 3600.0,
+                                ws_utc.isoformat(),
+                                uncovered_end.isoformat(),
+                                oldest_sample_ts.isoformat(),
+                            )
+
+                    if gap_state_changed:
+                        await self.async_persist_state()
 
                     stats = telemetry.history_stats
                     _LOGGER.info(
@@ -1240,6 +1385,21 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         should_overwrite_history,
                         stats.elapsed_ms if stats else 0,
                     )
+                elif records_to_fetch > 0 and is_auto_backfill and history_window_start is not None:
+                    ws_utc = dt_util.as_utc(history_window_start)
+                    uncovered_s = (self.last_poll_success - ws_utc).total_seconds()
+                    if uncovered_s >= UNFILLED_GAP_MIN_SECONDS:
+                        if self._record_unfilled_gap(
+                            ws_utc, self.last_poll_success, "no_flash_samples"
+                        ):
+                            await self.async_persist_state()
+                        _LOGGER.warning(
+                            "%s: flash history returned 0 samples for %.1fh absence (%s -> %s) — possible BM6 reset or power disconnect; marking as data gap",
+                            self.log_label,
+                            uncovered_s / 3600.0,
+                            ws_utc.isoformat(),
+                            self.last_poll_success.isoformat(),
+                        )
 
             # Free large decrypted hex payload from RAM once archival save is complete
             telemetry.raw_history_hex = None

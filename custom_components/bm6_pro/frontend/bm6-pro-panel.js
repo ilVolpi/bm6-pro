@@ -38,6 +38,7 @@ const I18N = {
     trendTitle: "Voltage History",
     noHistory: "Not enough Recorder statistics for this window yet.",
     noLiveGap: "No live data",
+    noDataGap: "No data",
     crankTitle: "100 Hz Cranking Waveform",
     noCrank: "No cranking event captured yet.",
     crankV: "Min Voltage",
@@ -121,6 +122,7 @@ const I18N = {
     trendTitle: "Andamento Tensione",
     noHistory: "Statistiche Recorder insufficienti per questa finestra.",
     noLiveGap: "Nessun dato live",
+    noDataGap: "Nessun dato",
     crankTitle: "Curva Avviamento 100 Hz",
     noCrank: "Nessun avviamento ancora acquisito.",
     crankV: "Tensione Min",
@@ -265,7 +267,7 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.7.2";
+    this._version = "0.7.3";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};
@@ -384,20 +386,24 @@ class BM6ProPanel extends HTMLElement {
         });
         this._historyByMac[v.mac] = {
           points: Array.isArray(res?.points) ? res.points : [],
+          period_ms: res?.period_ms ?? null,
           window_start_ms: res?.window_start_ms ?? null,
           window_end_ms: res?.window_end_ms ?? null,
           cutoff_ms: res?.cutoff_ms ?? null,
           is_live: res?.is_live ?? true,
           stale_reason: res?.stale_reason ?? null,
+          gaps: Array.isArray(res?.gaps) ? res.gaps : [],
         };
       } catch (_err) {
         this._historyByMac[v.mac] = {
           points: [],
+          period_ms: null,
           window_start_ms: null,
           window_end_ms: null,
           cutoff_ms: null,
           is_live: true,
           stale_reason: null,
+          gaps: [],
         };
       }
     });
@@ -555,10 +561,53 @@ class BM6ProPanel extends HTMLElement {
     `;
   }
 
+  _computeHistorySegmentsAndGaps(v, hist) {
+    const pts = Array.isArray(hist.points) ? hist.points : [];
+    const periodMs = hist.period_ms || (this._range === "24h" ? 300000 : 3600000);
+    const gapBreakMs = Math.max(periodMs * 2.5, 15 * 60 * 1000);
+    const explicitGaps = Array.isArray(hist.gaps) ? hist.gaps : [];
+
+    const segments = [];
+    const visualGaps = [];
+    if (pts.length > 0) {
+      let cur = [pts[0]];
+      for (let i = 1; i < pts.length; i++) {
+        const prev = pts[i - 1];
+        const p = pts[i];
+        const dt = p.t - prev.t;
+        const crossesExplicit = explicitGaps.some(
+          (g) => g.end_ms > prev.t && g.start_ms < p.t && (g.end_ms - g.start_ms) >= periodMs
+        );
+        if (dt > gapBreakMs || crossesExplicit) {
+          segments.push(cur);
+          visualGaps.push({ start: prev.t, end: p.t, kind: "internal" });
+          cur = [p];
+        } else {
+          cur.push(p);
+        }
+      }
+      segments.push(cur);
+    }
+
+    const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
+    const tMin = pts.length > 0
+      ? (hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t)
+      : (hist.window_start_ms || 0);
+    const tMax = pts.length > 0
+      ? (hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t)
+      : (hist.window_end_ms || 0);
+
+    if (lastPt && (!hist.is_live || !v.live?.is_live) && (tMax - lastPt.t) > Math.max(periodMs, 5 * 60 * 1000)) {
+      visualGaps.push({ start: lastPt.t, end: tMax, kind: "trailing" });
+    }
+
+    return { pts, segments, visualGaps, periodMs, tMin, tMax };
+  }
+
   _buildHistorySvg(v, t) {
     const hist = this._historyByMac[v.mac] || { points: [] };
-    const pts = Array.isArray(hist.points) ? hist.points : [];
-    if (pts.length < 2) {
+    const { pts, segments, visualGaps, tMin, tMax } = this._computeHistorySegmentsAndGaps(v, hist);
+    if (pts.length < 1) {
       return `<div class="empty-chart">${esc(t.noHistory)}</div>`;
     }
     const W = 420;
@@ -584,17 +633,9 @@ class BM6ProPanel extends HTMLElement {
       yMax = Math.ceil((yMax + 0.08) * 10) / 10;
     }
 
-    const lastPt = pts[pts.length - 1];
-    const tMin = hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t;
-    const tMax = hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t;
     const tSpan = Math.max(1, tMax - tMin);
     const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
     const yOf = (val) => padT + (1 - (val - yMin) / (yMax - yMin)) * plotH;
-
-    const meanCoords = pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.mean).toFixed(1)}`).join(" ");
-    const upperCoords = pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.max).toFixed(1)}`);
-    const lowerCoords = [...pts].reverse().map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.min).toFixed(1)}`);
-    const bandPath = `M ${upperCoords.join(" L ")} L ${lowerCoords.join(" L ")} Z`;
 
     const refLine = (val, color, dash) => {
       if (val < yMin || val > yMax) return "";
@@ -605,23 +646,52 @@ class BM6ProPanel extends HTMLElement {
     const yMid = (yMin + yMax) / 2;
     const tMid = tMin + tSpan / 2;
 
-    // Visual trailing gap when vehicle is Away / Proxy Offline / Stale
-    let gapHtml = "";
-    const hasTrailingGap = (!hist.is_live || !v.live?.is_live) && (tMax - lastPt.t) > 5 * 60 * 1000;
-    if (hasTrailingGap) {
-      const gx = xOf(lastPt.t);
-      const gw = Math.max(0, (W - padR) - gx);
-      if (gw >= 3) {
-        const endY = yOf(lastPt.mean).toFixed(1);
-        const gapLbl = gw >= 54 ? `<text x="${(gx + gw / 2).toFixed(1)}" y="${(padT + plotH / 2 + 3).toFixed(1)}" text-anchor="middle" class="gap-lbl">${esc(t.noLiveGap)}</text>` : "";
-        gapHtml = `
-          <rect x="${gx.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="var(--secondary-text-color)" opacity="0.09"/>
-          <line x1="${gx.toFixed(1)}" y1="${padT}" x2="${gx.toFixed(1)}" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="3,3" opacity="0.7"/>
-          <circle cx="${gx.toFixed(1)}" cy="${endY}" r="3" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.2"/>
-          ${gapLbl}
-        `;
+    // Render shaded gap regions (both internal reset/away gaps and trailing Away/Offline gap)
+    const gapsHtml = visualGaps.map((g) => {
+      const gx1 = xOf(g.start);
+      const gx2 = xOf(g.end);
+      const gw = Math.max(0, gx2 - gx1);
+      if (gw < 2) return "";
+      const lblTxt = g.kind === "trailing" ? t.noLiveGap : t.noDataGap;
+      const gapLbl = gw >= 46
+        ? `<text x="${(gx1 + gw / 2).toFixed(1)}" y="${(padT + plotH / 2 + 3).toFixed(1)}" text-anchor="middle" class="gap-lbl">${esc(lblTxt)}</text>`
+        : "";
+      const rightLine = g.kind === "internal"
+        ? `<line x1="${gx2.toFixed(1)}" y1="${padT}" x2="${gx2.toFixed(1)}" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>`
+        : "";
+      return `
+        <rect x="${gx1.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="var(--secondary-text-color)" opacity="0.10"/>
+        <line x1="${gx1.toFixed(1)}" y1="${padT}" x2="${gx1.toFixed(1)}" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>
+        ${rightLine}
+        ${gapLbl}
+      `;
+    }).join("");
+
+    // Render each contiguous telemetry segment independently (never draw straight lines across gaps)
+    const segmentsHtml = segments.map((seg, idx) => {
+      if (seg.length === 1) {
+        const p = seg[0];
+        return `<circle cx="${xOf(p.t).toFixed(1)}" cy="${yOf(p.mean).toFixed(1)}" r="3" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.2"/>`;
       }
-    }
+      const meanCoords = seg.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.mean).toFixed(1)}`).join(" ");
+      const upperCoords = seg.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.max).toFixed(1)}`);
+      const lowerCoords = [...seg].reverse().map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.min).toFixed(1)}`);
+      const bandPath = `M ${upperCoords.join(" L ")} L ${lowerCoords.join(" L ")} Z`;
+      const endDots = [];
+      if (idx > 0) {
+        const p0 = seg[0];
+        endDots.push(`<circle cx="${xOf(p0.t).toFixed(1)}" cy="${yOf(p0.mean).toFixed(1)}" r="2.6" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.1"/>`);
+      }
+      if (idx < segments.length - 1 || visualGaps.some((g) => g.kind === "trailing")) {
+        const pLast = seg[seg.length - 1];
+        endDots.push(`<circle cx="${xOf(pLast.t).toFixed(1)}" cy="${yOf(pLast.mean).toFixed(1)}" r="2.6" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.1"/>`);
+      }
+      return `
+        <path d="${bandPath}" fill="var(--primary-color)" opacity="0.16"/>
+        <polyline points="${meanCoords}" fill="none" stroke="var(--primary-color)" stroke-width="2" stroke-linejoin="round"/>
+        ${endDots.join("")}
+      `;
+    }).join("");
 
     return `
       <div class="chart-wrap" data-chart="history" data-mac="${esc(v.mac)}">
@@ -631,9 +701,8 @@ class BM6ProPanel extends HTMLElement {
           <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
           ${refLine(th.charge, "#fbc02d", "4,3")}
           ${refLine(th.asap, "#ef5350", "4,3")}
-          ${gapHtml}
-          <path d="${bandPath}" fill="var(--primary-color)" opacity="0.16"/>
-          <polyline points="${meanCoords}" fill="none" stroke="var(--primary-color)" stroke-width="2" stroke-linejoin="round"/>
+          ${gapsHtml}
+          ${segmentsHtml}
           <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>
           <circle class="hover-dot" cx="0" cy="0" r="3.5" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.5" style="display:none"/>
           <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="axis-lbl">${yMax.toFixed(1)}V</text>
@@ -901,8 +970,8 @@ class BM6ProPanel extends HTMLElement {
 
         if (kind === "history") {
           const hist = this._historyByMac[mac] || { points: [] };
-          const pts = Array.isArray(hist.points) ? hist.points : [];
-          if (pts.length < 2) return;
+          const { pts, visualGaps, periodMs, tMin, tMax } = this._computeHistorySegmentsAndGaps(vehicle, hist);
+          if (pts.length < 1) return;
           const th = vehicle.thresholds;
           let yMin = Math.min(...pts.map((p) => p.min), th.asap - 0.1);
           let yMax = Math.max(...pts.map((p) => p.max), th.charge + 0.15);
@@ -914,18 +983,20 @@ class BM6ProPanel extends HTMLElement {
             yMin = Math.floor((yMin - 0.08) * 10) / 10;
             yMax = Math.ceil((yMax + 0.08) * 10) / 10;
           }
-          const lastPt = pts[pts.length - 1];
-          const tMin = hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t;
-          const tMax = hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t;
           const targetT = tMin + normX * (tMax - tMin);
-          const inGap = (!hist.is_live || !vehicle.live?.is_live) && targetT > lastPt.t + 5 * 60 * 1000;
-          if (inGap) {
+          const marginMs = Math.min(periodMs * 0.35, 10 * 60 * 1000);
+          const hitGap = visualGaps.find((g) => {
+            if (g.kind === "trailing") return targetT > g.start + marginMs;
+            return targetT > g.start + marginMs && targetT < g.end - marginMs;
+          });
+          if (hitGap) {
             const gx = padL + normX * plotW;
             vLine.setAttribute("x1", gx.toFixed(1));
             vLine.setAttribute("x2", gx.toFixed(1));
             vLine.style.display = "";
             dot.style.display = "none";
-            tip.textContent = `${fmtShortDate(targetT, this._range)} · ${this._t().noLiveGap}`;
+            const gapText = hitGap.kind === "trailing" ? this._t().noLiveGap : this._t().noDataGap;
+            tip.textContent = `${fmtShortDate(targetT, this._range)} · ${gapText}`;
             tip.style.display = "block";
             tip.style.left = `${clamp((gx / W) * 100, 18, 82)}%`;
             return;

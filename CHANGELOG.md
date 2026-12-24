@@ -2,6 +2,13 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.7.3] - 2026-12-24
+### Fixed
+- **Segmented `Voltage History` Chart & Honest Gap Visualization (`frontend.py`, `bm6-pro-panel.js`):** The SVG voltage chart now splits data into contiguous segments whenever timestamp jumps exceed `2.5×` the statistics period (or cross a tracked unfilled gap), rendering shaded dashed `No data` regions instead of bridging missing intervals with straight lines.
+- **Unfilled Gap & BM6 Flash-Reset Detection (`coordinator.py`, `const.py`):** When a vehicle returns after an absence or power-cycle and `d15505` flash history does not cover the expected window (e.g. BM6 firmware freeze/reset, 12 V disconnect, `history_sync` disabled, or transfer failure), BM6 Pro logs an explicit `WARNING`, persists the uncovered window in `.storage/` (`unfilled_gaps`, 35-day retention), filters out any synthetic flat `hold_last` Recorder buckets inside that window in `bm6_pro/history`, and automatically clears the gap if later backfilled by a verified import.
+### Changed
+- **Default `offline_mode` for New Vehicles (`const.py`, `config_flow.py`):** Changed default `Behavior While Away` to **`Show Unavailable while away`** for newly added vehicles so Home Assistant Recorder / Long-Term Statistics never log synthetic flat readings while Away or Proxy Offline. The built-in `BM6 Pro` sidebar panel still displays the last cached reading from `.storage/` in monochrome. Existing entries keep their saved setting and can be switched to `Show Unavailable while away` in Options.
+
 ## [0.7.2] - 2026-12-23
 ### Fixed
 - **Voltage History Chart Accuracy While Away / Offline (`frontend.py`, `bm6-pro-panel.js`):** When `offline_mode: hold_last` keeps sensors available while a vehicle is Away or the BLE proxy is offline, Home Assistant Recorder continues logging synthetic flat statistics. `bm6_pro/history` now trims points strictly at the last real BLE poll timestamp (`data_timestamp`), and the panel plots the full `24h / 7d / 30d` window up to `now` with a shaded dashed trailing gap (`No live data`) instead of drawing a misleading flat line up to the current minute.

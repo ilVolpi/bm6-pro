@@ -125,7 +125,7 @@ OCV_TEMP_COEFF_V_PER_C = 0.0012
 
 OFFLINE_MODE_HOLD = "hold_last"
 OFFLINE_MODE_UNAVAILABLE = "unavailable"
-DEFAULT_OFFLINE_MODE = OFFLINE_MODE_HOLD
+DEFAULT_OFFLINE_MODE = OFFLINE_MODE_UNAVAILABLE
 
 # Flash history step (verified: 1 sample every 120 seconds -> 30/hour, 720/day)
 HISTORY_STEP_SECONDS = 120
@@ -139,6 +139,9 @@ HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every recei
 HISTORY_MAX_TOTAL_TIMEOUT_S = 120.0  # Upper bound for full uint16 dumps even on weak RSSI
 HISTORY_MIN_SAMPLES_PER_HOUR = 20  # Require >= 20/30 samples to avoid partial-hour overwrites
 HISTORY_MAX_RETRIES = 2  # Retry failed/corrupted automatic backfill up to 2 times
+UNFILLED_GAP_MIN_SECONDS = 900  # Minimum uncovered absence (>= 15 min) recorded as a data gap
+UNFILLED_GAP_RETENTION_DAYS = 35  # Retain gap markers across the 30-day dashboard window
+UNFILLED_GAP_MAX_ENTRIES = 100
 
 # Confirmed cranking header_p3 time unit: 120 seconds (2 minutes) per tick
 CRANKING_P3_STEP_SECONDS = 120

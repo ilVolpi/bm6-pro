@@ -71,8 +71,8 @@ SOC_MODE_OPTIONS = {
 }
 
 OFFLINE_MODE_OPTIONS = {
-    OFFLINE_MODE_HOLD: "Hold last valid value (Recommended)",
-    OFFLINE_MODE_UNAVAILABLE: "Show Unavailable while away",
+    OFFLINE_MODE_UNAVAILABLE: "Show Unavailable while away (Recommended — keeps Recorder history clean)",
+    OFFLINE_MODE_HOLD: "Hold last valid value (Legacy — logs flat Recorder history while away)",
 }
 
 
