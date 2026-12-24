@@ -328,7 +328,7 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.8.0";
+    this._version = "0.8.1";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};
@@ -1410,8 +1410,9 @@ class BM6ProPanel extends HTMLElement {
       <div class="range-bar-wrap">
         <div class="range-bar" role="group" aria-label="History window">
           ${items.map((it) => {
-            const active = this._range === it.key || (it.key === "custom" && this._customOpen);
-            return `<button class="range-btn ${active ? "active" : ""}" data-range="${it.key}">${esc(it.label)}</button>`;
+            const isActive = this._range === it.key;
+            const isOpen = it.key === "custom" && this._customOpen && !isActive;
+            return `<button class="range-btn ${isActive ? "active" : ""} ${isOpen ? "open" : ""}" data-range="${it.key}">${esc(it.label)}</button>`;
           }).join("")}
         </div>
         ${customPanelHtml}
@@ -1578,6 +1579,11 @@ class BM6ProPanel extends HTMLElement {
           background: var(--primary-color, #03a9f4);
           color: #ffffff;
         }
+        .range-btn.open {
+          background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent);
+          color: var(--primary-color, #03a9f4);
+          box-shadow: inset 0 0 0 1px var(--primary-color, #03a9f4);
+        }
         .custom-panel {
           padding: 12px;
           border-radius: 10px;
@@ -1644,10 +1650,12 @@ class BM6ProPanel extends HTMLElement {
 
         .cards-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
           gap: 16px;
         }
         .veh-card {
+          min-width: 0;
+          container-type: inline-size;
           background: var(--card-background-color, #ffffff);
           border: 1px solid var(--ha-card-border-color, var(--divider-color, rgba(0,0,0,0.12)));
           border-radius: var(--ha-card-border-radius, 12px);
@@ -1779,9 +1787,16 @@ class BM6ProPanel extends HTMLElement {
 
         .gauge-row {
           display: grid;
-          grid-template-columns: 192px 1fr;
+          grid-template-columns: 192px minmax(0, 1fr);
           gap: 12px;
           align-items: center;
+        }
+        .gauge-col { min-width: 0; }
+        @container (max-width: 410px) {
+          .gauge-row { grid-template-columns: 1fr; }
+        }
+        @container (max-width: 340px) {
+          .crank-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
         @media (max-width: 480px) {
           .topbar { padding: max(6px, env(safe-area-inset-top)) 10px 6px 8px; gap: 6px; }
@@ -1806,16 +1821,19 @@ class BM6ProPanel extends HTMLElement {
 
         .kpi-grid {
           display: grid;
-          grid-template-columns: 1fr 1fr;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
           gap: 8px;
+          min-width: 0;
         }
         .kpi-muted .kpi-box {
           opacity: 0.78;
         }
         .kpi-box {
+          min-width: 0;
           padding: 8px 10px;
           border-radius: 8px;
           background: var(--secondary-background-color, rgba(128,128,128,0.08));
+          overflow-wrap: break-word;
         }
         .kpi-lbl { font-size: 10.5px; color: var(--secondary-text-color); text-transform: uppercase; letter-spacing: 0.3px; }
         .kpi-val { font-size: 15px; font-weight: 600; margin-top: 3px; }
@@ -1879,11 +1897,12 @@ class BM6ProPanel extends HTMLElement {
 
         .crank-kpis {
           display: grid;
-          grid-template-columns: repeat(4, 1fr);
+          grid-template-columns: repeat(4, minmax(0, 1fr));
           gap: 6px;
           margin-bottom: 8px;
         }
         .ck {
+          min-width: 0;
           padding: 6px 8px;
           border-radius: 7px;
           background: var(--secondary-background-color, rgba(128,128,128,0.08));

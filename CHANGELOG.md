@@ -2,6 +2,11 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.8.1] - 2026-12-24
+### Fixed
+- **Desktop Card Grid Overflow & Responsive Container Queries (`bm6-pro-panel.js`):** Restored the 3-column desktop card layout (`minmax(min(100%, 420px), 1fr)`) so KPI boxes (`Temperature`, `Trend / Guard`) no longer overflow the right border of vehicle cards on desktop screens, and added CSS Container Queries (`container-type: inline-size`, `@container (max-width: 410px)` + `minmax(0, 1fr)` / `min-width: 0` guards) so cards cleanly stack gauge and KPIs at any split-window or tablet width.
+- **Range Bar `Custom` Button Open State (`bm6-pro-panel.js`):** Separated the open-drawer state (`.open`, subtle tinted border) from the active applied range (`.active`, solid primary fill) so opening the `Custom` picker no longer highlights two range buttons simultaneously.
+
 ## [0.8.0] - 2026-12-24
 ### Added
 - **Extended Adaptive Voltage History Ranges (`frontend.py`, `bm6-pro-panel.js`):** Added **`1h`**, **`12h`**, **`24h`**, **`7d`**, **`30d`**, **`All`**, and **`Custom`** (quick relative *Last N min/hours/days* and absolute *From → To* `datetime-local` pickers). `bm6_pro/history` automatically selects the optimal Recorder source: raw states (`<= 6h`, handling steady-state continuation and native `unavailable` breaks), `5minute` stats (`<= 48h`), `hour` LTS (`<= 45d`), and `day`/`week` LTS (`All` / long custom spans).

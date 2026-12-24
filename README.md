@@ -6,7 +6,7 @@
 
 A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
 
-> **Release (`v0.8.0`):** Includes the mobile-responsive `BM6 Pro` sidebar dashboard (`1h / 12h / 24h / 7d / 30d / All / Custom` adaptive history, live radial poll countdown rings, honest gap segmentation), native Home Assistant Device Triggers, recalibrated lead-acid chemistry thresholds, and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
+> **Release (`v0.8.1`):** Includes the mobile-responsive `BM6 Pro` sidebar dashboard (`1h / 12h / 24h / 7d / 30d / All / Custom` adaptive history, live radial poll countdown rings, honest gap segmentation), native Home Assistant Device Triggers, recalibrated lead-acid chemistry thresholds, and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 
