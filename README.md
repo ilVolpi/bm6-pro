@@ -119,7 +119,7 @@ Or add manually in HACS:
 1. Open **HACS** in Home Assistant.
 2. Open the top-right menu (`⋮`) → **Custom repositories**.
 3. Add `https://github.com/ilVolpi/bm6-pro` with category **Integration**.
-4. Search for **BM6 Pro Battery Monitor**, install it, and restart Home Assistant.
+4. Search for **BM6 Pro Battery Monitor**, install it (enable *Show beta versions* for pre-releases if needed), and restart Home Assistant.
 
 ### Option 2: Manual Installation
 1. Copy `custom_components/bm6_pro` into your Home Assistant `/config/custom_components/` directory.
