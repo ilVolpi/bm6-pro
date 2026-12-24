@@ -60,9 +60,9 @@ BATTERY_PROFILES = {
     BATTERY_TYPE_LEAD_ACID: {
         "v100": 12.70,
         "v0": 11.80,
-        "charge": 12.35,
-        "asap": 12.20,
-        "damage": 12.05,
+        "charge": 12.40,
+        "asap": 12.25,
+        "damage": 12.10,
         "charging": 13.20,
         "temp_comp": True,
         "sulfates": True,
@@ -70,8 +70,8 @@ BATTERY_PROFILES = {
     BATTERY_TYPE_AGM: {
         "v100": 12.85,
         "v0": 11.90,
-        "charge": 12.45,
-        "asap": 12.30,
+        "charge": 12.50,
+        "asap": 12.35,
         "damage": 12.15,
         "charging": 13.25,
         "temp_comp": True,
@@ -80,9 +80,9 @@ BATTERY_PROFILES = {
     BATTERY_TYPE_EFB: {
         "v100": 12.78,
         "v0": 11.85,
-        "charge": 12.40,
-        "asap": 12.25,
-        "damage": 12.10,
+        "charge": 12.45,
+        "asap": 12.30,
+        "damage": 12.15,
         "charging": 13.22,
         "temp_comp": True,
         "sulfates": True,
@@ -90,8 +90,8 @@ BATTERY_PROFILES = {
     BATTERY_TYPE_GEL: {
         "v100": 12.85,
         "v0": 11.90,
-        "charge": 12.45,
-        "asap": 12.30,
+        "charge": 12.50,
+        "asap": 12.35,
         "damage": 12.15,
         "charging": 13.25,
         "temp_comp": True,
@@ -196,11 +196,11 @@ DISCHARGE_FAST_SLOPE_V_PER_H = -0.06   # Trigger at <= -0.06 V/h
 DISCHARGE_FAST_MIN_DROP_V = -0.04      # Net drop >= 4x BM6 ADC LSB (0.01 V)
 DISCHARGE_POST_CHARGE_LOCKOUT_S = 5400 # 90 min surface-charge relaxation guard after charging
 
-# Slow Standby Drift estimator (hourly OLS on resting v25 over 2-7 days)
+# Slow Standby Drift estimator (hourly OLS on resting v25 over 1-7 days)
 DRIFT_SLOW_WINDOW_S = 7 * 86400        # Keep up to 7 days of hourly resting samples
 DRIFT_SLOW_BUCKET_S = 3600             # 1 sample per hour
-DRIFT_SLOW_MIN_SPAN_S = 48 * 3600      # Require >= 48 h of clean resting history
-DRIFT_SLOW_MIN_SAMPLES = 12            # Require >= 12 hourly points
+DRIFT_SLOW_MIN_SPAN_S = 24 * 3600      # Require >= 24 h of clean resting history
+DRIFT_SLOW_MIN_SAMPLES = 8             # Require >= 8 hourly points
 DRIFT_SLOW_MIN_DROP_V = -0.03          # Require >= 30 mV cumulative drop
 DRIFT_SLOW_MAX_SLOPE_V_PER_H = -0.0002 # Minimum negative slope (~ -5 mV/day)
 

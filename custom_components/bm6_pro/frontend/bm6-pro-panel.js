@@ -1,8 +1,9 @@
 /**
  * BM6 Pro Battery Monitor — Custom Sidebar Panel (Zero-Dependency ES Module)
- * Native Home Assistant Light/Dark theme support, arc-mounted chemistry-calibrated SVG gauges,
- * 4-level traffic-light advisory, live vs cached/stale data indicators, Recorder/LTS voltage
- * history, and 100 Hz cranking archive viewer.
+ * Native Home Assistant Light/Dark theme support, mobile-safe responsive header,
+ * adaptive 1h/12h/24h/7d/30d/All/Custom history ranges, gap-segmented SVG charts,
+ * arc-mounted chemistry-calibrated gauges, radial in-place poll countdown rings,
+ * 4-level traffic-light advisory, and 100 Hz cranking archive viewer.
  */
 
 const I18N = {
@@ -29,6 +30,10 @@ const I18N = {
     staleOutdated: "Stale Data",
     noData: "No Data",
     lastReadingPrefix: "Last reading",
+    nextPollIn: "Next poll in",
+    pollQueued: "BLE queue",
+    pollActive: "Polling BLE",
+    pollDue: "Due",
     soc: "State of Charge",
     temp: "Temperature",
     state: "State",
@@ -36,9 +41,19 @@ const I18N = {
     lockoutActive: "Post-charge guard",
     noDriftYet: "Calibrating",
     trendTitle: "Voltage History",
-    noHistory: "Not enough Recorder statistics for this window yet.",
+    noHistory: "Not enough Recorder data for this window yet.",
     noLiveGap: "No live data",
     noDataGap: "No data",
+    rangeAll: "All",
+    rangeCustom: "Custom",
+    customQuick: "Last",
+    customMin: "min",
+    customHours: "hours",
+    customDays: "days",
+    customFrom: "From",
+    customTo: "To",
+    customApply: "Apply",
+    customErr: "Start time must be before end time (min 1 min).",
     crankTitle: "100 Hz Cranking Waveform",
     noCrank: "No cranking event captured yet.",
     crankV: "Min Voltage",
@@ -92,7 +107,7 @@ const I18N = {
   },
   it: {
     title: "BM6 Pro",
-    syncAll: "Sincronizza Tutti",
+    syncAll: "Sync Tutti",
     sync: "Sincronizza",
     syncing: "Sync...",
     refresh: "Aggiorna",
@@ -113,6 +128,10 @@ const I18N = {
     staleOutdated: "Dato non recente",
     noData: "Nessun dato",
     lastReadingPrefix: "Ultimo dato",
+    nextPollIn: "Prossimo poll tra",
+    pollQueued: "In coda BLE",
+    pollActive: "Lettura BLE",
+    pollDue: "In corso",
     soc: "Carica (SoC)",
     temp: "Temperatura",
     state: "Stato",
@@ -120,9 +139,19 @@ const I18N = {
     lockoutActive: "Attesa post-carica",
     noDriftYet: "In calibrazione",
     trendTitle: "Andamento Tensione",
-    noHistory: "Statistiche Recorder insufficienti per questa finestra.",
+    noHistory: "Dati Recorder insufficienti per questa finestra.",
     noLiveGap: "Nessun dato live",
     noDataGap: "Nessun dato",
+    rangeAll: "Tutti",
+    rangeCustom: "Custom",
+    customQuick: "Ultimi",
+    customMin: "min",
+    customHours: "ore",
+    customDays: "giorni",
+    customFrom: "Da",
+    customTo: "A",
+    customApply: "Applica",
+    customErr: "L'inizio deve precedere la fine (almeno 1 min).",
     crankTitle: "Curva Avviamento 100 Hz",
     noCrank: "Nessun avviamento ancora acquisito.",
     crankV: "Tensione Min",
@@ -193,6 +222,9 @@ const COLOR_MAP = {
   unknown: { fg: "var(--secondary-text-color)", bg: "rgba(128, 128, 128, 0.12)", dot: "#9e9e9e", border: "rgba(128, 128, 128, 0.30)" },
 };
 
+const RING_R = 6.5;
+const RING_C = 2 * Math.PI * RING_R;
+
 function esc(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -211,26 +243,50 @@ function fmtNum(val, decimals = 2, fallback = "—") {
   return Number(val).toFixed(decimals);
 }
 
-function fmtRelativeTime(iso, t) {
+function fmtRelativeTime(iso, t, nowMs = Date.now()) {
   if (!iso) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "—";
-  const diffS = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  const diffS = Math.max(0, Math.floor((nowMs - d.getTime()) / 1000));
   if (diffS < 60) return t.ago.justNow;
   if (diffS < 3600) return `${Math.floor(diffS / 60)}${t.ago.min}`;
   if (diffS < 86400) return `${Math.floor(diffS / 3600)}${t.ago.hour}`;
   return `${Math.floor(diffS / 86400)}${t.ago.day}`;
 }
 
-function fmtShortDate(tsMs, rangeKey) {
+function fmtCountdown(sec) {
+  const s = Math.max(0, Math.ceil(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, "0")}`;
+}
+
+function fmtAxisDate(tsMs, spanMs) {
   const d = new Date(tsMs);
   if (Number.isNaN(d.getTime())) return "";
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   const dd = String(d.getDate()).padStart(2, "0");
   const mo = String(d.getMonth() + 1).padStart(2, "0");
-  if (rangeKey === "24h") return `${hh}:${mm}`;
-  return `${dd}/${mo} ${hh}:00`;
+  const yy = String(d.getFullYear()).slice(-2);
+  if (spanMs <= 36 * 3600 * 1000) return `${hh}:${mm}`;
+  if (spanMs <= 45 * 86400 * 1000) return `${dd}/${mo} ${hh}:00`;
+  return `${dd}/${mo}/${yy}`;
+}
+
+function fmtTooltipDate(tsMs, spanMs, isRaw) {
+  const d = new Date(tsMs);
+  if (Number.isNaN(d.getTime())) return "";
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  const yy = String(d.getFullYear()).slice(-2);
+  if (isRaw && spanMs <= 36 * 3600 * 1000) return `${hh}:${mm}:${ss}`;
+  if (spanMs <= 36 * 3600 * 1000) return `${hh}:${mm}`;
+  if (spanMs <= 45 * 86400 * 1000) return `${dd}/${mo} ${hh}:${mm}`;
+  return `${dd}/${mo}/${yy}`;
 }
 
 function fmtFullDate(iso) {
@@ -243,6 +299,11 @@ function fmtFullDate(iso) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function toDatetimeLocalValue(dateObj) {
+  const d = new Date(dateObj.getTime() - dateObj.getTimezoneOffset() * 60000);
+  return d.toISOString().slice(0, 16);
 }
 
 function polarToCartesian(cx, cy, r, angleDeg) {
@@ -267,18 +328,31 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.7.3";
+    this._version = "0.8.0";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};
     this._syncingMacs = new Set();
     this._syncingAll = false;
     this._range = "24h";
+    this._customOpen = false;
+    this._customRelVal = 30;
+    this._customRelUnit = "min";
+    const nowInit = new Date();
+    this._customFromLocal = toDatetimeLocalValue(new Date(nowInit.getTime() - 6 * 3600 * 1000));
+    this._customToLocal = toDatetimeLocalValue(nowInit);
+    this._customStartIso = null;
+    this._customEndIso = null;
+    this._customLabel = "";
+    this._customError = "";
     this._loading = true;
     this._error = null;
     this._lastStateSig = "";
     this._refreshTimer = null;
-    this._clockTimer = null;
+    this._tickTimer = null;
+    this._tickCount = 0;
+    this._clockOffsetMs = 0;
+    this._lastDueFetchMs = 0;
     this._renderedOnce = false;
   }
 
@@ -328,22 +402,22 @@ class BM6ProPanel extends HTMLElement {
     if (this._hass && !this._renderedOnce) {
       this._loadAll();
     }
-    clearInterval(this._clockTimer);
-    this._clockTimer = setInterval(() => {
-      if (this._renderedOnce && this._vehicles.length > 0) {
-        this._render();
-      }
-    }, 30000);
+    clearInterval(this._tickTimer);
+    this._tickTimer = setInterval(() => this._tickInPlace(), 1000);
   }
 
   disconnectedCallback() {
     clearTimeout(this._refreshTimer);
-    clearInterval(this._clockTimer);
+    clearInterval(this._tickTimer);
   }
 
   _t() {
     const lang = (this._hass?.language || navigator.language || "en").toLowerCase();
     return lang.startsWith("it") ? I18N.it : I18N.en;
+  }
+
+  _nowMs() {
+    return Date.now() + this._clockOffsetMs;
   }
 
   async _loadAll() {
@@ -366,26 +440,45 @@ class BM6ProPanel extends HTMLElement {
     if (!this._hass) return;
     const resp = await this._hass.callWS({ type: "bm6_pro/dashboard" });
     this._version = resp?.version || this._version;
+    if (resp?.server_now) {
+      const srvMs = Date.parse(resp.server_now);
+      if (!Number.isNaN(srvMs)) {
+        this._clockOffsetMs = srvMs - Date.now();
+      }
+    }
     this._vehicles = Array.isArray(resp?.vehicles) ? resp.vehicles : [];
     for (const v of this._vehicles) {
       if (!(v.mac in this._selectedCrankIdx)) {
         this._selectedCrankIdx[v.mac] = 0;
       }
     }
-    if (reRender) this._render();
+    if (reRender) {
+      const focusedInCustom = Boolean(this.shadowRoot?.activeElement?.closest?.(".custom-panel"));
+      if (!focusedInCustom) {
+        this._render();
+      } else {
+        this._updateCountdownsInPlace();
+      }
+    }
   }
 
   async _loadAllHistories() {
     if (!this._hass || !this._vehicles.length) return;
     const tasks = this._vehicles.map(async (v) => {
       try {
-        const res = await this._hass.callWS({
+        const payload = {
           type: "bm6_pro/history",
           mac: v.mac,
           range: this._range,
-        });
+        };
+        if (this._range === "custom" && this._customStartIso) {
+          payload.start = this._customStartIso;
+          if (this._customEndIso) payload.end = this._customEndIso;
+        }
+        const res = await this._hass.callWS(payload);
         this._historyByMac[v.mac] = {
           points: Array.isArray(res?.points) ? res.points : [],
+          period: res?.period ?? "hour",
           period_ms: res?.period_ms ?? null,
           window_start_ms: res?.window_start_ms ?? null,
           window_end_ms: res?.window_end_ms ?? null,
@@ -397,6 +490,7 @@ class BM6ProPanel extends HTMLElement {
       } catch (_err) {
         this._historyByMac[v.mac] = {
           points: [],
+          period: "hour",
           period_ms: null,
           window_start_ms: null,
           window_end_ms: null,
@@ -411,8 +505,57 @@ class BM6ProPanel extends HTMLElement {
   }
 
   async _setRange(rangeKey) {
+    if (rangeKey === "custom") {
+      this._customOpen = !this._customOpen;
+      this._customError = "";
+      this._render();
+      return;
+    }
+    this._customOpen = false;
+    this._customError = "";
     if (this._range === rangeKey) return;
     this._range = rangeKey;
+    this._render();
+    await this._loadAllHistories();
+    this._render();
+  }
+
+  async _applyQuickCustom() {
+    const t = this._t();
+    const val = Math.max(1, Number(this._customRelVal) || 30);
+    const mult = this._customRelUnit === "min" ? 60000 : (this._customRelUnit === "hours" ? 3600000 : 86400000);
+    const endDt = new Date(this._nowMs());
+    const startDt = new Date(endDt.getTime() - val * mult);
+    this._customStartIso = startDt.toISOString();
+    this._customEndIso = endDt.toISOString();
+    this._customFromLocal = toDatetimeLocalValue(startDt);
+    this._customToLocal = toDatetimeLocalValue(endDt);
+    const unitLbl = this._customRelUnit === "min" ? t.customMin : (this._customRelUnit === "hours" ? t.customHours : t.customDays);
+    this._customLabel = `${val} ${unitLbl}`;
+    this._customError = "";
+    this._range = "custom";
+    this._customOpen = false;
+    this._render();
+    await this._loadAllHistories();
+    this._render();
+  }
+
+  async _applyAbsoluteCustom() {
+    const t = this._t();
+    const fromDt = new Date(this._customFromLocal);
+    const toDt = this._customToLocal ? new Date(this._customToLocal) : new Date(this._nowMs());
+    if (Number.isNaN(fromDt.getTime()) || Number.isNaN(toDt.getTime()) || (toDt.getTime() - fromDt.getTime()) < 60000) {
+      this._customError = t.customErr;
+      this._render();
+      return;
+    }
+    this._customStartIso = fromDt.toISOString();
+    this._customEndIso = toDt.toISOString();
+    const spanMs = toDt.getTime() - fromDt.getTime();
+    this._customLabel = `${fmtAxisDate(fromDt.getTime(), spanMs)} – ${fmtAxisDate(toDt.getTime(), spanMs)}`;
+    this._customError = "";
+    this._range = "custom";
+    this._customOpen = false;
     this._render();
     await this._loadAllHistories();
     this._render();
@@ -459,16 +602,145 @@ class BM6ProPanel extends HTMLElement {
     }
   }
 
+  _tickInPlace() {
+    if (!this._renderedOnce || !this._vehicles.length) return;
+    this._tickCount += 1;
+    const anyDue = this._updateCountdownsInPlace();
+
+    if (this._tickCount % 15 === 0) {
+      this._updateRelativeTimesInPlace();
+    }
+
+    if (anyDue && (Date.now() - this._lastDueFetchMs) >= 5000) {
+      this._lastDueFetchMs = Date.now();
+      this._loadDashboardOnly(true).catch(() => {});
+    }
+  }
+
+  _computeCountdownState(v, t) {
+    const poll = v.poll || {};
+    const phase = poll.poll_phase || (v.live?.scanner_online && v.live?.in_box ? "countdown" : "paused");
+    const intervalS = Math.max(15, Number(poll.scan_interval_s) || 300);
+
+    if (phase === "paused" || !v.live?.scanner_online || !v.live?.in_box) {
+      return { visible: false, phase: "paused", offset: RING_C, text: "", title: "", due: false };
+    }
+    if (this._syncingMacs.has(v.mac) || this._syncingAll || phase === "polling") {
+      return {
+        visible: true,
+        phase: "polling",
+        offset: RING_C * 0.65,
+        text: "BLE",
+        title: t.pollActive,
+        due: true,
+      };
+    }
+    if (phase === "queued") {
+      return {
+        visible: true,
+        phase: "queued",
+        offset: RING_C * 0.75,
+        text: "...",
+        title: t.pollQueued,
+        due: true,
+      };
+    }
+
+    const nextMs = poll.next_poll_at ? Date.parse(poll.next_poll_at) : NaN;
+    if (Number.isNaN(nextMs)) {
+      return { visible: false, phase: "paused", offset: RING_C, text: "", title: "", due: false };
+    }
+    const remS = (nextMs - this._nowMs()) / 1000.0;
+    if (remS <= 0) {
+      return {
+        visible: true,
+        phase: "queued",
+        offset: RING_C * 0.75,
+        text: "0:00",
+        title: t.pollDue,
+        due: true,
+      };
+    }
+    const frac = clamp(remS / intervalS, 0, 1);
+    const offset = RING_C * (1 - frac);
+    const txt = fmtCountdown(remS);
+    return {
+      visible: true,
+      phase: "countdown",
+      offset,
+      text: txt,
+      title: `${t.nextPollIn} ${txt}`,
+      due: false,
+    };
+  }
+
+  _updateCountdownsInPlace() {
+    const t = this._t();
+    let anyDue = false;
+    for (const v of this._vehicles) {
+      const node = this.shadowRoot?.querySelector(`[data-countdown-mac="${CSS.escape(v.mac)}"]`);
+      if (!node) continue;
+      const st = this._computeCountdownState(v, t);
+      if (!st.visible) {
+        node.style.display = "none";
+        continue;
+      }
+      node.style.display = "inline-flex";
+      node.title = st.title;
+      node.classList.toggle("cd-queued", st.phase === "queued");
+      node.classList.toggle("cd-polling", st.phase === "polling");
+      const arc = node.querySelector(".cd-arc");
+      if (arc) arc.setAttribute("stroke-dashoffset", st.offset.toFixed(2));
+      const lbl = node.querySelector(".cd-txt");
+      if (lbl && lbl.textContent !== st.text) lbl.textContent = st.text;
+      if (st.due) anyDue = true;
+    }
+    return anyDue;
+  }
+
+  _updateRelativeTimesInPlace() {
+    const t = this._t();
+    const nowMs = this._nowMs();
+    for (const el of this.shadowRoot?.querySelectorAll("[data-rel-ts]") || []) {
+      const iso = el.getAttribute("data-rel-ts");
+      const prefix = el.getAttribute("data-rel-prefix") || "";
+      if (!iso) continue;
+      const rel = fmtRelativeTime(iso, t, nowMs);
+      const nextTxt = prefix ? `${prefix} · ${rel}` : rel;
+      if (el.textContent !== nextTxt) el.textContent = nextTxt;
+    }
+  }
+
+  _buildCountdownHtml(v, t) {
+    const st = this._computeCountdownState(v, t);
+    const cls = st.phase === "polling" ? "cd-polling" : (st.phase === "queued" ? "cd-queued" : "");
+    const disp = st.visible ? "inline-flex" : "none";
+    return `
+      <span class="cd-pill ${cls}" data-countdown-mac="${esc(v.mac)}" style="display:${disp}" title="${esc(st.title)}">
+        <svg class="cd-svg" viewBox="0 0 18 18" aria-hidden="true">
+          <circle class="cd-track" cx="9" cy="9" r="${RING_R}" fill="none" stroke-width="2"/>
+          <circle class="cd-arc" cx="9" cy="9" r="${RING_R}" fill="none" stroke-width="2"
+            stroke-dasharray="${RING_C.toFixed(2)}" stroke-dashoffset="${st.offset.toFixed(2)}"
+            stroke-linecap="round" transform="rotate(-90 9 9)"/>
+        </svg>
+        <span class="cd-txt">${esc(st.text)}</span>
+      </span>
+    `;
+  }
+
   _getFreshnessMeta(v, t) {
     const isLive = Boolean(v.live?.is_live);
     const reason = v.live?.stale_reason || null;
-    const ageStr = v.live?.data_timestamp ? fmtRelativeTime(v.live.data_timestamp, t) : null;
+    const dataIso = v.live?.data_timestamp || null;
+    const ageStr = dataIso ? fmtRelativeTime(dataIso, t, this._nowMs()) : null;
 
     if (isLive) {
       return {
         isLive: true,
         isStale: false,
         pillClass: "pill-live",
+        prefix: t.liveBadge,
+        dataIso,
         pillText: ageStr ? `${t.liveBadge} · ${ageStr}` : t.liveBadge,
         ageStr,
         shortLabel: t.liveBadge,
@@ -487,6 +759,8 @@ class BM6ProPanel extends HTMLElement {
       isLive: false,
       isStale: true,
       pillClass,
+      prefix: label,
+      dataIso,
       pillText: ageStr ? `${label} · ${ageStr}` : label,
       ageStr,
       shortLabel: label,
@@ -523,7 +797,6 @@ class BM6ProPanel extends HTMLElement {
       })
       .join("");
 
-    // Option A: Arc-mounted pointer straddling the colored band (zero overlap with center voltage text)
     const liveV = v.live.voltage;
     let pointerHtml = "";
     if (liveV !== null && liveV !== undefined) {
@@ -554,7 +827,7 @@ class BM6ProPanel extends HTMLElement {
         ${pointerHtml}
         <text x="${cx}" y="${cy - 18}" text-anchor="middle" class="gauge-val">${fmtNum(liveV, 2)} V</text>
         <text x="${cx}" y="${cy + 1}" text-anchor="middle" class="gauge-sub">${esc(v25Text)}</text>
-        ${freshness.isStale && freshness.ageStr ? `<text x="${cx}" y="${cy + 17}" text-anchor="middle" class="gauge-stale-lbl">${esc(subLine)}</text>` : ""}
+        ${freshness.isStale && freshness.ageStr ? `<text x="${cx}" y="${cy + 17}" text-anchor="middle" class="gauge-stale-lbl" data-rel-ts="${esc(freshness.dataIso || "")}" data-rel-prefix="${esc(t.lastReadingPrefix)}">${esc(subLine)}</text>` : ""}
         <text x="14" y="${cy + 17}" text-anchor="start" class="gauge-tick">${vMin.toFixed(1)}V</text>
         <text x="206" y="${cy + 17}" text-anchor="end" class="gauge-tick">${vMax.toFixed(1)}V</text>
       </svg>
@@ -563,22 +836,45 @@ class BM6ProPanel extends HTMLElement {
 
   _computeHistorySegmentsAndGaps(v, hist) {
     const pts = Array.isArray(hist.points) ? hist.points : [];
-    const periodMs = hist.period_ms || (this._range === "24h" ? 300000 : 3600000);
+    const isRaw = hist.period === "raw";
+    const periodMs = hist.period_ms || (this._range === "24h" || this._range === "12h" ? 300000 : 3600000);
     const gapBreakMs = Math.max(periodMs * 2.5, 15 * 60 * 1000);
     const explicitGaps = Array.isArray(hist.gaps) ? hist.gaps : [];
+    const minOverlapMs = isRaw ? 60000 : periodMs;
 
     const segments = [];
     const visualGaps = [];
+
+    const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
+    const tMin = pts.length > 0
+      ? (hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t)
+      : (hist.window_start_ms || 0);
+    const tMax = pts.length > 0
+      ? (hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t)
+      : (hist.window_end_ms || 0);
+
+    // Leading gap when an explicit gap covers the start of the window before the first point
+    if (pts.length > 0 && (pts[0].t - tMin) >= minOverlapMs) {
+      const coversLeft = explicitGaps.some(
+        (g) => (Math.min(g.end_ms, pts[0].t) - Math.max(g.start_ms, tMin)) >= minOverlapMs
+      );
+      if (coversLeft) {
+        visualGaps.push({ start: tMin, end: pts[0].t, kind: "leading" });
+      }
+    }
+
     if (pts.length > 0) {
       let cur = [pts[0]];
       for (let i = 1; i < pts.length; i++) {
         const prev = pts[i - 1];
         const p = pts[i];
         const dt = p.t - prev.t;
+        // Exact intersection duration prevents double-break artifacts on partial boundary buckets
         const crossesExplicit = explicitGaps.some(
-          (g) => g.end_ms > prev.t && g.start_ms < p.t && (g.end_ms - g.start_ms) >= periodMs
+          (g) => (Math.min(g.end_ms, p.t) - Math.max(g.start_ms, prev.t)) >= minOverlapMs
         );
-        if (dt > gapBreakMs || crossesExplicit) {
+        const timeGap = !isRaw && dt > gapBreakMs;
+        if (timeGap || crossesExplicit) {
           segments.push(cur);
           visualGaps.push({ start: prev.t, end: p.t, kind: "internal" });
           cur = [p];
@@ -589,19 +885,18 @@ class BM6ProPanel extends HTMLElement {
       segments.push(cur);
     }
 
-    const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
-    const tMin = pts.length > 0
-      ? (hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t)
-      : (hist.window_start_ms || 0);
-    const tMax = pts.length > 0
-      ? (hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t)
-      : (hist.window_end_ms || 0);
-
-    if (lastPt && (!hist.is_live || !v.live?.is_live) && (tMax - lastPt.t) > Math.max(periodMs, 5 * 60 * 1000)) {
+    // Trailing gap only when cutoff falls inside the requested window (avoids false gaps on past custom windows)
+    const hasTrailingCutoff = hist.cutoff_ms !== null && hist.cutoff_ms !== undefined && hist.cutoff_ms < tMax;
+    if (
+      lastPt
+      && (!hist.is_live || !v.live?.is_live)
+      && hasTrailingCutoff
+      && (tMax - lastPt.t) > Math.max(isRaw ? 60000 : periodMs, 5 * 60 * 1000)
+    ) {
       visualGaps.push({ start: lastPt.t, end: tMax, kind: "trailing" });
     }
 
-    return { pts, segments, visualGaps, periodMs, tMin, tMax };
+    return { pts, segments, visualGaps, periodMs, isRaw, tMin, tMax };
   }
 
   _buildHistorySvg(v, t) {
@@ -646,7 +941,6 @@ class BM6ProPanel extends HTMLElement {
     const yMid = (yMin + yMax) / 2;
     const tMid = tMin + tSpan / 2;
 
-    // Render shaded gap regions (both internal reset/away gaps and trailing Away/Offline gap)
     const gapsHtml = visualGaps.map((g) => {
       const gx1 = xOf(g.start);
       const gx2 = xOf(g.end);
@@ -656,38 +950,46 @@ class BM6ProPanel extends HTMLElement {
       const gapLbl = gw >= 46
         ? `<text x="${(gx1 + gw / 2).toFixed(1)}" y="${(padT + plotH / 2 + 3).toFixed(1)}" text-anchor="middle" class="gap-lbl">${esc(lblTxt)}</text>`
         : "";
-      const rightLine = g.kind === "internal"
+      const leftLine = g.kind !== "leading"
+        ? `<line x1="${gx1.toFixed(1)}" y1="${padT}" x2="${gx1.toFixed(1)}" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>`
+        : "";
+      const rightLine = g.kind !== "trailing"
         ? `<line x1="${gx2.toFixed(1)}" y1="${padT}" x2="${gx2.toFixed(1)}" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>`
         : "";
       return `
         <rect x="${gx1.toFixed(1)}" y="${padT}" width="${gw.toFixed(1)}" height="${plotH}" fill="var(--secondary-text-color)" opacity="0.10"/>
-        <line x1="${gx1.toFixed(1)}" y1="${padT}" x2="${gx1.toFixed(1)}" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="3,3" opacity="0.65"/>
+        ${leftLine}
         ${rightLine}
         ${gapLbl}
       `;
     }).join("");
 
-    // Render each contiguous telemetry segment independently (never draw straight lines across gaps)
+    const hasLeading = visualGaps.some((g) => g.kind === "leading");
+    const hasTrailing = visualGaps.some((g) => g.kind === "trailing");
     const segmentsHtml = segments.map((seg, idx) => {
       if (seg.length === 1) {
         const p = seg[0];
         return `<circle cx="${xOf(p.t).toFixed(1)}" cy="${yOf(p.mean).toFixed(1)}" r="3" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.2"/>`;
       }
       const meanCoords = seg.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.mean).toFixed(1)}`).join(" ");
-      const upperCoords = seg.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.max).toFixed(1)}`);
-      const lowerCoords = [...seg].reverse().map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.min).toFixed(1)}`);
-      const bandPath = `M ${upperCoords.join(" L ")} L ${lowerCoords.join(" L ")} Z`;
+      const hasBand = seg.some((p) => p.max !== p.min);
+      let bandHtml = "";
+      if (hasBand) {
+        const upperCoords = seg.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.max).toFixed(1)}`);
+        const lowerCoords = [...seg].reverse().map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.min).toFixed(1)}`);
+        bandHtml = `<path d="M ${upperCoords.join(" L ")} L ${lowerCoords.join(" L ")} Z" fill="var(--primary-color)" opacity="0.16"/>`;
+      }
       const endDots = [];
-      if (idx > 0) {
+      if (idx > 0 || (idx === 0 && hasLeading)) {
         const p0 = seg[0];
         endDots.push(`<circle cx="${xOf(p0.t).toFixed(1)}" cy="${yOf(p0.mean).toFixed(1)}" r="2.6" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.1"/>`);
       }
-      if (idx < segments.length - 1 || visualGaps.some((g) => g.kind === "trailing")) {
+      if (idx < segments.length - 1 || (idx === segments.length - 1 && hasTrailing)) {
         const pLast = seg[seg.length - 1];
         endDots.push(`<circle cx="${xOf(pLast.t).toFixed(1)}" cy="${yOf(pLast.mean).toFixed(1)}" r="2.6" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.1"/>`);
       }
       return `
-        <path d="${bandPath}" fill="var(--primary-color)" opacity="0.16"/>
+        ${bandHtml}
         <polyline points="${meanCoords}" fill="none" stroke="var(--primary-color)" stroke-width="2" stroke-linejoin="round"/>
         ${endDots.join("")}
       `;
@@ -708,9 +1010,9 @@ class BM6ProPanel extends HTMLElement {
           <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="axis-lbl">${yMax.toFixed(1)}V</text>
           <text x="${padL - 5}" y="${(yOf(yMid) + 3).toFixed(1)}" text-anchor="end" class="axis-lbl">${yMid.toFixed(1)}V</text>
           <text x="${padL - 5}" y="${H - padB + 3}" text-anchor="end" class="axis-lbl">${yMin.toFixed(1)}V</text>
-          <text x="${padL}" y="${H - 5}" text-anchor="start" class="axis-lbl">${esc(fmtShortDate(tMin, this._range))}</text>
-          <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 5}" text-anchor="middle" class="axis-lbl">${esc(fmtShortDate(tMid, this._range))}</text>
-          <text x="${W - padR}" y="${H - 5}" text-anchor="end" class="axis-lbl">${esc(fmtShortDate(tMax, this._range))}</text>
+          <text x="${padL}" y="${H - 5}" text-anchor="start" class="axis-lbl">${esc(fmtAxisDate(tMin, tSpan))}</text>
+          <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 5}" text-anchor="middle" class="axis-lbl">${esc(fmtAxisDate(tMid, tSpan))}</text>
+          <text x="${W - padR}" y="${H - 5}" text-anchor="end" class="axis-lbl">${esc(fmtAxisDate(tMax, tSpan))}</text>
         </svg>
         <div class="tooltip" style="display:none"></div>
       </div>
@@ -783,6 +1085,12 @@ class BM6ProPanel extends HTMLElement {
         <div class="tooltip" style="display:none"></div>
       </div>
     `;
+  }
+
+  _activeRangeLabel(t) {
+    if (this._range === "all") return t.rangeAll;
+    if (this._range === "custom") return this._customLabel || t.rangeCustom;
+    return this._range;
   }
 
   _buildVehicleCard(v, t) {
@@ -866,8 +1174,9 @@ class BM6ProPanel extends HTMLElement {
             <div class="veh-meta">
               <span class="pill ${presenceClass}">${esc(presenceLabel)}</span>
               <span class="pill ${freshness.pillClass}">
-                <span class="pill-dot"></span>${esc(freshness.pillText)}
+                <span class="pill-dot"></span><span data-rel-ts="${esc(freshness.dataIso || "")}" data-rel-prefix="${esc(freshness.prefix)}">${esc(freshness.pillText)}</span>
               </span>
+              ${this._buildCountdownHtml(v, t)}
               <span class="meta-txt">${esc(rssiTxt)}</span>
               <span class="meta-txt">${esc(v.mac)}</span>
             </div>
@@ -910,7 +1219,7 @@ class BM6ProPanel extends HTMLElement {
 
         <div class="block">
           <div class="block-head">
-            <span class="block-title">${esc(t.trendTitle)} (${esc(this._range)})</span>
+            <span class="block-title">${esc(t.trendTitle)} (${esc(this._activeRangeLabel(t))})</span>
             <span class="legend">
               <span class="leg-item"><i style="background:#fbc02d"></i>${thLabel(v.thresholds.charge)}</span>
               <span class="leg-item"><i style="background:#ef5350"></i>${thLabel(v.thresholds.asap)}</span>
@@ -922,7 +1231,7 @@ class BM6ProPanel extends HTMLElement {
         <div class="block">
           <div class="block-head">
             <span class="block-title">${esc(t.crankTitle)}</span>
-            <span class="crank-age">${crank ? esc(fmtRelativeTime(crank.timestamp, t)) : ""}</span>
+            <span class="crank-age" data-rel-ts="${esc(crank?.timestamp || "")}">${crank ? esc(fmtRelativeTime(crank.timestamp, t, this._nowMs())) : ""}</span>
           </div>
           ${crank ? `
             <div class="crank-kpis">
@@ -965,12 +1274,13 @@ class BM6ProPanel extends HTMLElement {
       const onMove = (ev) => {
         const rect = svg.getBoundingClientRect();
         if (rect.width <= 0) return;
-        const relX = ((ev.clientX - rect.left) / rect.width) * W;
+        const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
+        const relX = ((clientX - rect.left) / rect.width) * W;
         const normX = clamp((relX - padL) / plotW, 0, 1);
 
         if (kind === "history") {
           const hist = this._historyByMac[mac] || { points: [] };
-          const { pts, visualGaps, periodMs, tMin, tMax } = this._computeHistorySegmentsAndGaps(vehicle, hist);
+          const { pts, visualGaps, periodMs, isRaw, tMin, tMax } = this._computeHistorySegmentsAndGaps(vehicle, hist);
           if (pts.length < 1) return;
           const th = vehicle.thresholds;
           let yMin = Math.min(...pts.map((p) => p.min), th.asap - 0.1);
@@ -983,10 +1293,12 @@ class BM6ProPanel extends HTMLElement {
             yMin = Math.floor((yMin - 0.08) * 10) / 10;
             yMax = Math.ceil((yMax + 0.08) * 10) / 10;
           }
-          const targetT = tMin + normX * (tMax - tMin);
+          const tSpan = Math.max(1, tMax - tMin);
+          const targetT = tMin + normX * tSpan;
           const marginMs = Math.min(periodMs * 0.35, 10 * 60 * 1000);
           const hitGap = visualGaps.find((g) => {
             if (g.kind === "trailing") return targetT > g.start + marginMs;
+            if (g.kind === "leading") return targetT < g.end - marginMs;
             return targetT > g.start + marginMs && targetT < g.end - marginMs;
           });
           if (hitGap) {
@@ -996,7 +1308,7 @@ class BM6ProPanel extends HTMLElement {
             vLine.style.display = "";
             dot.style.display = "none";
             const gapText = hitGap.kind === "trailing" ? this._t().noLiveGap : this._t().noDataGap;
-            tip.textContent = `${fmtShortDate(targetT, this._range)} · ${gapText}`;
+            tip.textContent = `${fmtTooltipDate(targetT, tSpan, isRaw)} · ${gapText}`;
             tip.style.display = "block";
             tip.style.left = `${clamp((gx / W) * 100, 18, 82)}%`;
             return;
@@ -1010,7 +1322,7 @@ class BM6ProPanel extends HTMLElement {
               best = p;
             }
           }
-          const sx = padL + ((best.t - tMin) / Math.max(1, tMax - tMin)) * plotW;
+          const sx = padL + ((best.t - tMin) / tSpan) * plotW;
           const sy = padT + (1 - (best.mean - yMin) / (yMax - yMin)) * plotH;
           vLine.setAttribute("x1", sx.toFixed(1));
           vLine.setAttribute("x2", sx.toFixed(1));
@@ -1018,7 +1330,10 @@ class BM6ProPanel extends HTMLElement {
           dot.setAttribute("cy", sy.toFixed(1));
           vLine.style.display = "";
           dot.style.display = "";
-          tip.textContent = `${fmtShortDate(best.t, this._range)} · ${best.mean.toFixed(2)}V (${best.min.toFixed(2)}–${best.max.toFixed(2)}V)`;
+          const rangeTxt = best.min !== best.max
+            ? ` (${best.min.toFixed(2)}–${best.max.toFixed(2)}V)`
+            : "";
+          tip.textContent = `${fmtTooltipDate(best.t, tSpan, isRaw)} · ${best.mean.toFixed(2)}V${rangeTxt}`;
           tip.style.display = "block";
           tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
         } else {
@@ -1056,6 +1371,54 @@ class BM6ProPanel extends HTMLElement {
     }
   }
 
+  _buildRangeBarHtml(t) {
+    const items = [
+      { key: "1h", label: "1h" },
+      { key: "12h", label: "12h" },
+      { key: "24h", label: "24h" },
+      { key: "7d", label: "7d" },
+      { key: "30d", label: "30d" },
+      { key: "all", label: t.rangeAll },
+      { key: "custom", label: t.rangeCustom },
+    ];
+    const customPanelHtml = this._customOpen
+      ? `
+        <div class="custom-panel">
+          <div class="custom-row">
+            <label class="custom-lbl">${esc(t.customQuick)}</label>
+            <input class="custom-num" id="custom-rel-val" type="number" min="1" max="999" value="${esc(this._customRelVal)}"/>
+            <select class="custom-sel" id="custom-rel-unit">
+              <option value="min" ${this._customRelUnit === "min" ? "selected" : ""}>${esc(t.customMin)}</option>
+              <option value="hours" ${this._customRelUnit === "hours" ? "selected" : ""}>${esc(t.customHours)}</option>
+              <option value="days" ${this._customRelUnit === "days" ? "selected" : ""}>${esc(t.customDays)}</option>
+            </select>
+            <button class="custom-apply" id="btn-custom-quick">${esc(t.customApply)}</button>
+          </div>
+          <div class="custom-row">
+            <label class="custom-lbl">${esc(t.customFrom)}</label>
+            <input class="custom-dt" id="custom-from" type="datetime-local" value="${esc(this._customFromLocal)}"/>
+            <label class="custom-lbl">${esc(t.customTo)}</label>
+            <input class="custom-dt" id="custom-to" type="datetime-local" value="${esc(this._customToLocal)}"/>
+            <button class="custom-apply" id="btn-custom-abs">${esc(t.customApply)}</button>
+          </div>
+          ${this._customError ? `<div class="custom-err">${esc(this._customError)}</div>` : ""}
+        </div>
+      `
+      : "";
+
+    return `
+      <div class="range-bar-wrap">
+        <div class="range-bar" role="group" aria-label="History window">
+          ${items.map((it) => {
+            const active = this._range === it.key || (it.key === "custom" && this._customOpen);
+            return `<button class="range-btn ${active ? "active" : ""}" data-range="${it.key}">${esc(it.label)}</button>`;
+          }).join("")}
+        </div>
+        ${customPanelHtml}
+      </div>
+    `;
+  }
+
   _render() {
     this._renderedOnce = true;
     const t = this._t();
@@ -1081,6 +1444,7 @@ class BM6ProPanel extends HTMLElement {
       `;
     } else {
       mainContent = `
+        ${this._buildRangeBarHtml(t)}
         <div class="fleet-bar">
           <div class="fleet-chip"><span>${esc(t.fleetVehicles)}</span><strong>${total}</strong></div>
           <div class="fleet-chip"><span>${esc(t.fleetInRange)}</span><strong>${inRange}/${total}</strong></div>
@@ -1104,16 +1468,20 @@ class BM6ProPanel extends HTMLElement {
           box-sizing: border-box;
         }
         *, *::before, *::after { box-sizing: border-box; }
+        @keyframes bm6-spin {
+          from { transform: rotate(0deg); }
+          to { transform: rotate(360deg); }
+        }
         .topbar {
           position: sticky;
           top: 0;
           z-index: 5;
-          height: 56px;
-          padding: 0 16px;
+          min-height: 56px;
+          padding: max(8px, env(safe-area-inset-top)) 14px 8px 14px;
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 12px;
+          gap: 10px;
           background: var(--app-header-background-color, var(--primary-color, #03a9f4));
           color: var(--app-header-text-color, #ffffff);
           border-bottom: 1px solid var(--divider-color, rgba(0,0,0,0.12));
@@ -1121,71 +1489,138 @@ class BM6ProPanel extends HTMLElement {
         .topbar-left {
           display: flex;
           align-items: center;
-          gap: 10px;
+          gap: 8px;
           min-width: 0;
+          flex: 1 1 auto;
         }
         .topbar-title {
-          font-size: 19px;
+          font-size: 18px;
           font-weight: 500;
           white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .topbar-ver {
-          font-size: 11px;
+          font-size: 10.5px;
           font-weight: 600;
-          padding: 2px 8px;
+          padding: 2px 7px;
           border-radius: 999px;
-          border: 1px solid var(--divider-color, rgba(128,128,128,0.3));
+          border: 1px solid color-mix(in srgb, currentColor 26%, transparent);
           background: color-mix(in srgb, currentColor 8%, transparent);
+          white-space: nowrap;
+          flex-shrink: 0;
         }
         .topbar-actions {
           display: flex;
           align-items: center;
-          gap: 8px;
-          flex-wrap: wrap;
-        }
-        .seg-group {
-          display: inline-flex;
-          border-radius: 8px;
-          overflow: hidden;
-          border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
-          background: color-mix(in srgb, currentColor 6%, transparent);
-        }
-        .seg-btn {
-          border: none;
-          background: transparent;
-          color: inherit;
-          padding: 6px 11px;
-          font-size: 12px;
-          font-weight: 600;
-          cursor: pointer;
-        }
-        .seg-btn:hover:not(.active) {
-          background: color-mix(in srgb, currentColor 12%, transparent);
-        }
-        .seg-btn.active {
-          background: var(--primary-color, #03a9f4);
-          color: #ffffff;
+          gap: 6px;
+          flex-shrink: 0;
         }
         .hdr-btn {
-          border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
-          background: color-mix(in srgb, currentColor 6%, transparent);
+          border: 1px solid color-mix(in srgb, currentColor 26%, transparent);
+          background: color-mix(in srgb, currentColor 7%, transparent);
           color: inherit;
           border-radius: 8px;
-          padding: 6px 12px;
+          padding: 6px 10px;
           font-size: 12px;
           font-weight: 600;
           cursor: pointer;
+          white-space: nowrap;
         }
         .hdr-btn:hover:not(:disabled) {
-          background: color-mix(in srgb, currentColor 14%, transparent);
+          background: color-mix(in srgb, currentColor 15%, transparent);
         }
         .hdr-btn:disabled { opacity: 0.45; cursor: wait; }
 
         .content {
           max-width: 1480px;
           margin: 0 auto;
-          padding: 16px;
+          padding: 14px 16px max(40px, calc(20px + env(safe-area-inset-bottom))) 16px;
         }
+
+        .range-bar-wrap {
+          margin-bottom: 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .range-bar {
+          display: inline-flex;
+          align-items: center;
+          max-width: 100%;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          scrollbar-width: none;
+          border-radius: 10px;
+          background: var(--card-background-color, #ffffff);
+          border: 1px solid var(--ha-card-border-color, var(--divider-color, rgba(0,0,0,0.12)));
+          padding: 3px;
+          gap: 3px;
+          align-self: flex-start;
+        }
+        .range-bar::-webkit-scrollbar { display: none; }
+        .range-btn {
+          border: none;
+          background: transparent;
+          color: var(--primary-text-color);
+          padding: 6px 11px;
+          border-radius: 7px;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .range-btn:hover:not(.active) {
+          background: var(--secondary-background-color, rgba(128,128,128,0.12));
+        }
+        .range-btn.active {
+          background: var(--primary-color, #03a9f4);
+          color: #ffffff;
+        }
+        .custom-panel {
+          padding: 12px;
+          border-radius: 10px;
+          background: var(--card-background-color, #ffffff);
+          border: 1px solid var(--ha-card-border-color, var(--divider-color, rgba(0,0,0,0.12)));
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .custom-row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .custom-lbl {
+          font-size: 12px;
+          font-weight: 600;
+          color: var(--secondary-text-color);
+        }
+        .custom-num, .custom-sel, .custom-dt {
+          padding: 5px 8px;
+          border-radius: 7px;
+          border: 1px solid var(--divider-color, rgba(128,128,128,0.3));
+          background: var(--primary-background-color, transparent);
+          color: var(--primary-text-color);
+          font-size: 12.5px;
+          font-family: inherit;
+        }
+        .custom-num { width: 72px; }
+        .custom-apply {
+          border: none;
+          background: var(--primary-color, #03a9f4);
+          color: #ffffff;
+          border-radius: 7px;
+          padding: 6px 12px;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .custom-apply:hover { opacity: 0.9; }
+        .custom-err { font-size: 12px; color: #ef5350; font-weight: 600; }
+
         .fleet-bar {
           display: flex;
           flex-wrap: wrap;
@@ -1209,7 +1644,7 @@ class BM6ProPanel extends HTMLElement {
 
         .cards-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+          grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
           gap: 16px;
         }
         .veh-card {
@@ -1228,6 +1663,7 @@ class BM6ProPanel extends HTMLElement {
           justify-content: space-between;
           gap: 10px;
         }
+        .veh-title-col { min-width: 0; }
         .veh-title-row {
           display: flex;
           align-items: center;
@@ -1283,6 +1719,27 @@ class BM6ProPanel extends HTMLElement {
         .pill-stale { background: rgba(128,128,128,0.16); color: var(--secondary-text-color); border: 1px dashed rgba(128,128,128,0.45); }
         .pill-stale-err { background: rgba(245,124,0,0.16); color: #e65100; border: 1px dashed rgba(245,124,0,0.5); }
 
+        .cd-pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 1px 7px 1px 4px;
+          border-radius: 999px;
+          background: var(--secondary-background-color, rgba(128,128,128,0.12));
+          color: var(--secondary-text-color);
+          font-size: 10.5px;
+          font-weight: 600;
+          font-variant-numeric: tabular-nums;
+        }
+        .cd-svg { width: 15px; height: 15px; flex-shrink: 0; }
+        .cd-track { stroke: rgba(128,128,128,0.28); }
+        .cd-arc { stroke: var(--primary-color, #03a9f4); transition: stroke-dashoffset 0.35s linear; }
+        .cd-pill.cd-queued { color: #f57c00; }
+        .cd-pill.cd-queued .cd-arc { stroke: #f57c00; }
+        .cd-pill.cd-queued .cd-svg,
+        .cd-pill.cd-polling .cd-svg { animation: bm6-spin 1.4s linear infinite; }
+        .cd-pill.cd-polling { color: var(--primary-color, #03a9f4); }
+
         .btn-sync {
           border: 1px solid var(--divider-color, rgba(0,0,0,0.18));
           background: transparent;
@@ -1293,6 +1750,7 @@ class BM6ProPanel extends HTMLElement {
           font-weight: 600;
           cursor: pointer;
           white-space: nowrap;
+          flex-shrink: 0;
         }
         .btn-sync:hover:not(:disabled) { background: rgba(3, 169, 244, 0.1); }
         .btn-sync:disabled { opacity: 0.45; cursor: not-allowed; }
@@ -1325,7 +1783,11 @@ class BM6ProPanel extends HTMLElement {
           gap: 12px;
           align-items: center;
         }
-        @media (max-width: 460px) {
+        @media (max-width: 480px) {
+          .topbar { padding: max(6px, env(safe-area-inset-top)) 10px 6px 8px; gap: 6px; }
+          .topbar-title { font-size: 16px; }
+          .hdr-btn { padding: 5px 8px; font-size: 11.5px; }
+          .content { padding: 12px 10px max(48px, calc(24px + env(safe-area-inset-bottom))) 10px; }
           .gauge-row { grid-template-columns: 1fr; }
           .cards-grid { grid-template-columns: 1fr; }
         }
@@ -1464,9 +1926,6 @@ class BM6ProPanel extends HTMLElement {
           <span class="topbar-ver">v${esc(this._version)}</span>
         </div>
         <div class="topbar-actions">
-          <div class="seg-group" role="group" aria-label="History window">
-            ${["24h", "7d", "30d"].map((r) => `<button class="seg-btn ${this._range === r ? "active" : ""}" data-range="${r}">${r}</button>`).join("")}
-          </div>
           <button class="hdr-btn" id="btn-sync-all" ${this._syncingAll || !this._vehicles.length ? "disabled" : ""}>
             ${this._syncingAll ? esc(t.syncing) : esc(t.syncAll)}
           </button>
@@ -1490,6 +1949,17 @@ class BM6ProPanel extends HTMLElement {
     }
     this.shadowRoot.getElementById("btn-sync-all")?.addEventListener("click", () => this._syncAll());
     this.shadowRoot.getElementById("btn-refresh")?.addEventListener("click", () => this._loadAll());
+
+    const relValEl = this.shadowRoot.getElementById("custom-rel-val");
+    const relUnitEl = this.shadowRoot.getElementById("custom-rel-unit");
+    const fromEl = this.shadowRoot.getElementById("custom-from");
+    const toEl = this.shadowRoot.getElementById("custom-to");
+    relValEl?.addEventListener("input", (ev) => { this._customRelVal = ev.target.value; });
+    relUnitEl?.addEventListener("change", (ev) => { this._customRelUnit = ev.target.value; });
+    fromEl?.addEventListener("change", (ev) => { this._customFromLocal = ev.target.value; });
+    toEl?.addEventListener("change", (ev) => { this._customToLocal = ev.target.value; });
+    this.shadowRoot.getElementById("btn-custom-quick")?.addEventListener("click", () => this._applyQuickCustom());
+    this.shadowRoot.getElementById("btn-custom-abs")?.addEventListener("click", () => this._applyAbsoluteCustom());
 
     for (const btn of this.shadowRoot.querySelectorAll("[data-sync-mac]")) {
       btn.addEventListener("click", () => this._syncVehicle(btn.getAttribute("data-sync-mac")));

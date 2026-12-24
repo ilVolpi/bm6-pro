@@ -12,6 +12,7 @@ import voluptuous as vol
 from homeassistant.components import frontend as ha_frontend, panel_custom, websocket_api
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.recorder import get_instance as get_recorder_instance
+from homeassistant.components.recorder.history import get_significant_states
 from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -34,11 +35,22 @@ _LOGGER = logging.getLogger(__name__)
 FRONTEND_DIR = Path(__file__).parent / "frontend"
 MAX_PANEL_CRANKING_ARCHIVE = 30
 
-RANGE_CONFIG: dict[str, tuple[timedelta, str, str]] = {
-    "24h": (timedelta(hours=24), "5minute", "hour"),
-    "7d": (timedelta(days=7), "hour", "hour"),
-    "30d": (timedelta(days=30), "hour", "hour"),
+PRESET_DELTAS: dict[str, timedelta] = {
+    "1h": timedelta(hours=1),
+    "12h": timedelta(hours=12),
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
 }
+
+PERIOD_MS_MAP: dict[str, int] = {
+    "5minute": 300_000,
+    "hour": 3_600_000,
+    "day": 86_400_000,
+    "week": 604_800_000,
+}
+
+ALL_HISTORY_START = datetime(2020, 1, 1, tzinfo=dt_util.UTC)
 
 
 def _get_coordinators(hass: HomeAssistant) -> list[BM6ProCoordinator]:
@@ -91,7 +103,9 @@ def _resolve_device_id(hass: HomeAssistant, mac: str) -> str | None:
     return dev.id if dev is not None else None
 
 
-def _read_state_float(hass: HomeAssistant, entity_id: str | None) -> tuple[float | None, datetime | None]:
+def _read_state_float(
+    hass: HomeAssistant, entity_id: str | None
+) -> tuple[float | None, datetime | None]:
     """Read numeric state and last_updated from HA state machine as bootstrap fallback."""
     if not entity_id or not hasattr(hass, "states"):
         return None, None
@@ -178,7 +192,7 @@ def _normalize_cranking_entry(entry: dict[str, Any], charge_th: float) -> dict[s
 async def _serialize_vehicle(
     hass: HomeAssistant, coordinator: BM6ProCoordinator
 ) -> dict[str, Any]:
-    """Build complete dashboard payload for a single BM6 vehicle including freshness status."""
+    """Build complete dashboard payload for a single BM6 vehicle including freshness & poll status."""
     await coordinator._async_load_storage()  # noqa: SLF001
 
     now = dt_util.utcnow()
@@ -254,6 +268,7 @@ async def _serialize_vehicle(
             "charging": float(prof["charging"]),
             "sulfates": bool(prof.get("sulfates", True)),
         },
+        "poll": coordinator.get_poll_status(),
         "live": {
             "voltage": voltage,
             "voltage_25c": voltage_25c,
@@ -311,6 +326,179 @@ def _stat_start_ms(raw_start: Any) -> int | None:
     return None
 
 
+def _select_stat_periods(span_s: float) -> tuple[str, str]:
+    """Select primary and fallback Recorder statistics periods for a given span in seconds."""
+    if span_s <= 48 * 3600:
+        return "5minute", "hour"
+    if span_s <= 45 * 86400:
+        return "hour", "hour"
+    if span_s <= 730 * 86400:
+        return "day", "hour"
+    return "week", "day"
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into an aware UTC datetime."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.UTC)
+    return dt_util.as_utc(parsed)
+
+
+def _merge_gap_dicts(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort and merge overlapping gap dicts ({start_ms, end_ms, reason})."""
+    valid = [g for g in gaps if g["end_ms"] > g["start_ms"]]
+    if not valid:
+        return []
+    valid.sort(key=lambda g: g["start_ms"])
+    merged: list[dict[str, Any]] = [dict(valid[0])]
+    for g in valid[1:]:
+        prev = merged[-1]
+        if g["start_ms"] <= prev["end_ms"] + 60_000:
+            if g["end_ms"] > prev["end_ms"]:
+                prev["end_ms"] = g["end_ms"]
+        else:
+            merged.append(dict(g))
+    return merged
+
+
+def _query_raw_states_sync(
+    hass: HomeAssistant,
+    start_time: datetime,
+    end_time: datetime,
+    entity_id: str,
+) -> list[Any]:
+    """Run Recorder get_significant_states in executor with safe version fallback."""
+    try:
+        res = get_significant_states(
+            hass,
+            start_time,
+            end_time,
+            [entity_id],
+            include_start_time_state=True,
+            significant_changes_only=False,
+            minimal_response=False,
+            no_attributes=True,
+        )
+    except TypeError:
+        res = get_significant_states(
+            hass,
+            start_time,
+            end_time,
+            [entity_id],
+            include_start_time_state=True,
+            significant_changes_only=False,
+        )
+    return list((res or {}).get(entity_id, []))
+
+
+def _extract_raw_points_and_gaps(
+    states: list[Any],
+    window_start_ms: int,
+    window_end_ms: int,
+    cutoff_ms: int | None,
+    active_gaps: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert raw HA State rows into (points, raw_gaps) handling steady-state & unavailable intervals."""
+    effective_end_ms = (
+        min(window_end_ms, cutoff_ms) if cutoff_ms is not None else window_end_ms
+    )
+    points: list[dict[str, Any]] = []
+    raw_gaps: list[dict[str, Any]] = []
+    prev_valid: tuple[int, float] | None = None
+    gap_open_ms: int | None = None
+
+    def _in_explicit_gap(ts_ms: int) -> bool:
+        return any(
+            g["raw_start_ms"] <= ts_ms <= g["raw_end_ms"] for g in active_gaps
+        )
+
+    for st in states:
+        raw_val = getattr(st, "state", None)
+        if raw_val is None and isinstance(st, dict):
+            raw_val = st.get("state", st.get("s"))
+        st_dt = getattr(st, "last_changed", None) or getattr(st, "last_updated", None)
+        if st_dt is None and isinstance(st, dict):
+            st_dt = st.get("last_changed", st.get("last_updated", st.get("lu")))
+        st_ms = _stat_start_ms(st_dt)
+        if st_ms is None:
+            continue
+        t_ms = max(window_start_ms, st_ms)
+        if t_ms > effective_end_ms:
+            break
+
+        if raw_val in (None, "", "unknown", "unavailable"):
+            if prev_valid is not None and t_ms > prev_valid[0] + 10_000 and gap_open_ms is None:
+                hold_t = t_ms - 1_000
+                if not _in_explicit_gap(hold_t):
+                    points.append(
+                        {
+                            "t": hold_t,
+                            "mean": prev_valid[1],
+                            "min": prev_valid[1],
+                            "max": prev_valid[1],
+                        }
+                    )
+            if gap_open_ms is None:
+                gap_open_ms = t_ms
+            continue
+
+        try:
+            val = round(float(raw_val), 3)
+        except (TypeError, ValueError):
+            continue
+
+        if _in_explicit_gap(t_ms):
+            continue
+
+        if gap_open_ms is not None:
+            if t_ms - gap_open_ms >= 60_000:
+                raw_gaps.append(
+                    {
+                        "start_ms": gap_open_ms,
+                        "end_ms": t_ms,
+                        "reason": "unavailable",
+                    }
+                )
+            gap_open_ms = None
+
+        if points and points[-1]["t"] == t_ms:
+            points[-1] = {"t": t_ms, "mean": val, "min": val, "max": val}
+        else:
+            points.append({"t": t_ms, "mean": val, "min": val, "max": val})
+        prev_valid = (t_ms, val)
+
+    if gap_open_ms is not None:
+        if effective_end_ms - gap_open_ms >= 60_000:
+            raw_gaps.append(
+                {
+                    "start_ms": gap_open_ms,
+                    "end_ms": effective_end_ms,
+                    "reason": "unavailable",
+                }
+            )
+    elif prev_valid is not None and effective_end_ms > prev_valid[0] + 10_000:
+        if not _in_explicit_gap(effective_end_ms):
+            points.append(
+                {
+                    "t": effective_end_ms,
+                    "mean": prev_valid[1],
+                    "min": prev_valid[1],
+                    "max": prev_valid[1],
+                }
+            )
+
+    return points, raw_gaps
+
+
 @websocket_api.websocket_command({vol.Required("type"): "bm6_pro/dashboard"})
 @websocket_api.async_response
 async def ws_bm6_dashboard(
@@ -318,14 +506,15 @@ async def ws_bm6_dashboard(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return structured live, advisory, threshold, and cranking data for all BM6 vehicles."""
+    """Return structured live, advisory, threshold, poll countdown, and cranking data."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.7.3"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.0"))
     connection.send_result(
         msg["id"],
         {
             "version": version,
+            "server_now": dt_util.utcnow().isoformat(),
             "vehicles": vehicles,
         },
     )
@@ -335,7 +524,11 @@ async def ws_bm6_dashboard(
     {
         vol.Required("type"): "bm6_pro/history",
         vol.Required("mac"): str,
-        vol.Optional("range", default="24h"): vol.In(["24h", "7d", "30d"]),
+        vol.Optional("range", default="24h"): vol.In(
+            ["1h", "12h", "24h", "7d", "30d", "all", "custom"]
+        ),
+        vol.Optional("start"): str,
+        vol.Optional("end"): str,
     }
 )
 @websocket_api.async_response
@@ -344,10 +537,9 @@ async def ws_bm6_history(
     connection: websocket_api.ActiveConnection,
     msg: dict[str, Any],
 ) -> None:
-    """Return Recorder/LTS voltage trend series trimmed at real data_timestamp when stale/away."""
+    """Return adaptive Recorder raw/LTS voltage trend series with honest gap filtering."""
     mac = str(msg["mac"]).strip().upper()
     range_key = str(msg.get("range", "24h"))
-    delta, primary_period, fallback_period = RANGE_CONFIG[range_key]
 
     coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
     if coord is None:
@@ -356,8 +548,28 @@ async def ws_bm6_history(
 
     await coord._async_load_storage()  # noqa: SLF001
 
-    end_time = dt_util.utcnow()
-    start_time = end_time - delta
+    now = dt_util.utcnow()
+    end_time = now
+    if range_key == "custom":
+        start_parsed = _parse_iso_utc(msg.get("start"))
+        end_parsed = _parse_iso_utc(msg.get("end")) or now
+        if start_parsed is None:
+            connection.send_error(
+                msg["id"], "invalid_range", "Custom range requires a valid ISO start timestamp"
+            )
+            return
+        end_time = min(end_parsed, now)
+        start_time = start_parsed
+        if (end_time - start_time).total_seconds() < 60:
+            connection.send_error(
+                msg["id"], "invalid_range", "Custom range must span at least 1 minute"
+            )
+            return
+    elif range_key == "all":
+        start_time = ALL_HISTORY_START
+    else:
+        start_time = now - PRESET_DELTAS[range_key]
+
     window_start_ms = int(start_time.timestamp() * 1000)
     window_end_ms = int(end_time.timestamp() * 1000)
 
@@ -371,10 +583,7 @@ async def ws_bm6_history(
         if data_ts is None:
             data_ts = coord.last_seen or v_ts
 
-    is_live, stale_reason, _ = _compute_freshness(coord, live_v, data_ts, end_time)
-    # When offline_mode=hold_last keeps the sensor available while Away/Proxy Offline,
-    # HA Recorder writes flat synthetic statistics past data_ts. Trim them at data_ts
-    # so the chart ends honestly at the last real BLE reading and leaves a visible gap.
+    is_live, stale_reason, _ = _compute_freshness(coord, live_v, data_ts, now)
     cutoff_ms: int | None = None
     if not is_live and data_ts is not None:
         cutoff_ms = int(dt_util.as_utc(data_ts).timestamp() * 1000)
@@ -400,17 +609,22 @@ async def ws_bm6_history(
             }
         )
 
-    period_used = primary_period
-    period_ms = 300_000 if period_used == "5minute" else 3_600_000
+    scan_interval_s = (
+        int(coord.update_interval.total_seconds())
+        if coord.update_interval
+        else DEFAULT_SCAN_INTERVAL
+    )
+    span_s = max(60.0, (end_time - start_time).total_seconds())
 
     if not voltage_eid:
+        primary_period, _ = _select_stat_periods(span_s)
         connection.send_result(
             msg["id"],
             {
                 "mac": mac,
                 "range": range_key,
-                "period": period_used,
-                "period_ms": period_ms,
+                "period": primary_period,
+                "period_ms": PERIOD_MS_MAP.get(primary_period, 3_600_000),
                 "window_start_ms": window_start_ms,
                 "window_end_ms": window_end_ms,
                 "cutoff_ms": cutoff_ms,
@@ -426,59 +640,167 @@ async def ws_bm6_history(
         return
 
     points: list[dict[str, Any]] = []
+    extra_gaps: list[dict[str, Any]] = []
+    period_used = "hour"
+    period_ms = 3_600_000
+
     try:
         recorder = get_recorder_instance(hass)
-        raw = await recorder.async_add_executor_job(
-            statistics_during_period,
-            hass,
-            start_time,
-            end_time,
-            {voltage_eid},
-            primary_period,
-            None,
-            {"mean", "min", "max"},
-        )
-        rows = (raw or {}).get(voltage_eid, [])
-        if not rows and fallback_period != primary_period:
-            period_used = fallback_period
-            period_ms = 300_000 if period_used == "5minute" else 3_600_000
-            raw = await recorder.async_add_executor_job(
-                statistics_during_period,
+
+        # Short windows (<= 6h): prefer raw Recorder states for exact per-poll resolution
+        if range_key != "all" and span_s <= 6 * 3600:
+            raw_states = await recorder.async_add_executor_job(
+                _query_raw_states_sync,
                 hass,
                 start_time,
                 end_time,
-                {voltage_eid},
-                fallback_period,
-                None,
-                {"mean", "min", "max"},
+                voltage_eid,
             )
-            rows = (raw or {}).get(voltage_eid, [])
+            raw_pts, raw_gaps = _extract_raw_points_and_gaps(
+                raw_states,
+                window_start_ms=window_start_ms,
+                window_end_ms=window_end_ms,
+                cutoff_ms=cutoff_ms,
+                active_gaps=active_gaps,
+            )
+            if len(raw_pts) >= 2:
+                points = raw_pts
+                extra_gaps = raw_gaps
+                period_used = "raw"
+                period_ms = max(60_000, scan_interval_s * 1000)
 
-        for row in rows:
-            t_ms = _stat_start_ms(row.get("start"))
-            mean_v = row.get("mean")
-            if t_ms is None or mean_v is None:
-                continue
-            if cutoff_ms is not None and t_ms > cutoff_ms:
-                continue
-            # Filter synthetic flat hold_last buckets strictly contained inside any unfilled gap
-            if active_gaps and any(
-                t_ms >= g["raw_start_ms"] and (t_ms + period_ms) <= g["raw_end_ms"]
-                for g in active_gaps
-            ):
-                continue
-            min_v = row.get("min", mean_v)
-            max_v = row.get("max", mean_v)
-            points.append(
-                {
-                    "t": t_ms,
-                    "mean": round(float(mean_v), 3),
-                    "min": round(float(min_v), 3),
-                    "max": round(float(max_v), 3),
-                }
-            )
+        # Statistics path (for > 6h, "all", or short-window fallback when raw states were purged)
+        if not points:
+            if range_key == "all":
+                raw = await recorder.async_add_executor_job(
+                    statistics_during_period,
+                    hass,
+                    ALL_HISTORY_START,
+                    end_time,
+                    {voltage_eid},
+                    "day",
+                    None,
+                    {"mean", "min", "max"},
+                )
+                rows = (raw or {}).get(voltage_eid, [])
+                period_used = "day"
+                if rows:
+                    first_ms = _stat_start_ms(rows[0].get("start"))
+                    if first_ms is not None:
+                        window_start_ms = first_ms
+                        actual_start = datetime.fromtimestamp(
+                            first_ms / 1000.0, tz=dt_util.UTC
+                        )
+                        actual_span_s = max(
+                            60.0, (end_time - actual_start).total_seconds()
+                        )
+                        refined_period, _ = _select_stat_periods(actual_span_s)
+                        if refined_period != "day":
+                            raw_ref = await recorder.async_add_executor_job(
+                                statistics_during_period,
+                                hass,
+                                actual_start,
+                                end_time,
+                                {voltage_eid},
+                                refined_period,
+                                None,
+                                {"mean", "min", "max"},
+                            )
+                            ref_rows = (raw_ref or {}).get(voltage_eid, [])
+                            if ref_rows:
+                                rows = ref_rows
+                                period_used = refined_period
+                                ref_first = _stat_start_ms(rows[0].get("start"))
+                                if ref_first is not None:
+                                    window_start_ms = ref_first
+                else:
+                    # Brand new installation with <1 completed day bucket: fall back to hourly/5min
+                    for fb in ("hour", "5minute"):
+                        raw_fb = await recorder.async_add_executor_job(
+                            statistics_during_period,
+                            hass,
+                            end_time - timedelta(days=30),
+                            end_time,
+                            {voltage_eid},
+                            fb,
+                            None,
+                            {"mean", "min", "max"},
+                        )
+                        fb_rows = (raw_fb or {}).get(voltage_eid, [])
+                        if fb_rows:
+                            rows = fb_rows
+                            period_used = fb
+                            fb_first = _stat_start_ms(rows[0].get("start"))
+                            if fb_first is not None:
+                                window_start_ms = fb_first
+                            break
+                period_ms = PERIOD_MS_MAP.get(period_used, 86_400_000)
+            else:
+                primary_period, fallback_period = _select_stat_periods(span_s)
+                period_used = primary_period
+                raw = await recorder.async_add_executor_job(
+                    statistics_during_period,
+                    hass,
+                    start_time,
+                    end_time,
+                    {voltage_eid},
+                    primary_period,
+                    None,
+                    {"mean", "min", "max"},
+                )
+                rows = (raw or {}).get(voltage_eid, [])
+                if not rows and fallback_period != primary_period:
+                    period_used = fallback_period
+                    raw = await recorder.async_add_executor_job(
+                        statistics_during_period,
+                        hass,
+                        start_time,
+                        end_time,
+                        {voltage_eid},
+                        fallback_period,
+                        None,
+                        {"mean", "min", "max"},
+                    )
+                    rows = (raw or {}).get(voltage_eid, [])
+                period_ms = PERIOD_MS_MAP.get(period_used, 3_600_000)
+
+            for row in rows:
+                t_ms = _stat_start_ms(row.get("start"))
+                mean_v = row.get("mean")
+                if t_ms is None or mean_v is None:
+                    continue
+                if cutoff_ms is not None and t_ms > cutoff_ms:
+                    continue
+                if active_gaps and any(
+                    t_ms >= g["raw_start_ms"] and (t_ms + period_ms) <= g["raw_end_ms"]
+                    for g in active_gaps
+                ):
+                    continue
+                min_v = row.get("min", mean_v)
+                max_v = row.get("max", mean_v)
+                points.append(
+                    {
+                        "t": t_ms,
+                        "mean": round(float(mean_v), 3),
+                        "min": round(float(min_v), 3),
+                        "max": round(float(max_v), 3),
+                    }
+                )
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("%s: recorder history query error: %s", coord.log_label, err)
+
+    out_gaps = _merge_gap_dicts(
+        [
+            {
+                "start_ms": max(g["raw_start_ms"], window_start_ms),
+                "end_ms": min(g["raw_end_ms"], window_end_ms),
+                "reason": g["reason"],
+            }
+            for g in active_gaps
+            if g["raw_end_ms"] > window_start_ms and g["raw_start_ms"] < window_end_ms
+        ]
+        + extra_gaps
+    )
 
     connection.send_result(
         msg["id"],
@@ -492,10 +814,7 @@ async def ws_bm6_history(
             "cutoff_ms": cutoff_ms,
             "is_live": is_live,
             "stale_reason": stale_reason,
-            "gaps": [
-                {"start_ms": g["start_ms"], "end_ms": g["end_ms"], "reason": g["reason"]}
-                for g in active_gaps
-            ],
+            "gaps": out_gaps,
             "points": points,
         },
     )

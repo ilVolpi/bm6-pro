@@ -6,13 +6,13 @@
 
 A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
 
-> **Release (`v0.7.3`):** Includes the built-in `BM6 Pro` sidebar dashboard, official multi-vehicle alert Blueprint, and honest gap-segmented voltage history (handling BM6 flash resets and away periods cleanly). Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
+> **Release (`v0.8.0`):** Includes the mobile-responsive `BM6 Pro` sidebar dashboard (`1h / 12h / 24h / 7d / 30d / All / Custom` adaptive history, live radial poll countdown rings, honest gap segmentation), native Home Assistant Device Triggers, recalibrated lead-acid chemistry thresholds, and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 
 ## Key Features
 
-- **Built-In `BM6 Pro` Sidebar Panel (Zero External Frontend Dependencies):** Automatically registers a native Home Assistant sidebar dashboard displaying every configured BM6 with a 4-color traffic-light advisory banner, chemistry-calibrated SVG voltage gauges, `24h / 7d / 30d` Recorder/LTS voltage trend charts, and interactive 100 Hz cranking waveform graphs (with archive browsing up to the last 30 starts). Users who prefer not to see it can hide it per-user from Home Assistant's native *Profile → Sidebar* settings.
+- **Built-In `BM6 Pro` Sidebar Panel (Zero External Frontend Dependencies):** Automatically registers a native Home Assistant sidebar dashboard displaying every configured BM6 with a 4-color traffic-light advisory banner, chemistry-calibrated SVG voltage gauges, `1h / 12h / 24h / 7d / 30d / All / Custom` adaptive Recorder/LTS voltage trend charts, live radial BLE poll countdown rings, and interactive 100 Hz cranking waveform graphs (with archive browsing up to the last 30 starts). Users who prefer not to see it can hide it per-user from Home Assistant's native *Profile → Sidebar* settings.
 - **Serialized & Shared BLE Concurrency:** Defaults to 1 serialized connection slot (`max_concurrent_ble = 1`, configurable 1–3) shared via a global Home Assistant semaphore to prevent ESP32 Bluetooth Proxy contention and connection timeouts.
 - **Proxy-Offline Presence Guard (`Presence`):** Tracks passive BLE advertisements using monotonic scanner timestamps and monitors BLE proxy health. If the proxy goes offline, presence freezes (`unavailable`) instead of firing false `Away` transitions. Presence cursors (`last_departed`, `last_returned`, `last_seen`, `last_history_sync`) are persisted across restarts in `.storage/`.
 - **4-Level Traffic-Light Battery Advisory & Real `dV/dt` Discharge Detection:** Consolidates charge urgency into a single 4-level traffic light (`ok` Green → `charge_recommended` Yellow → `charge_asap` Red → `damage_risk` Purple) with `+0.05 V` hysteresis, `48 h` / `24 h` time-in-state escalation, proactive `<= 24 h` ETA pre-warning (from 2–7 day standby drift), and an OLS `dV/dt` active discharge detector (`30–60 min` window with `90 min` surface-charge lockout). Cranking CCA degradation (`degraded`) is tracked separately on **Cranking Status**.
@@ -20,6 +20,7 @@ A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for
 - **Engine Cranking Analysis & Long-Term Archive (`d15503`):** Performs a lightweight (`0.4 s`) cranking check on every poll and captures the 100 Hz cranking voltage waveform, cranking voltage, cranking duration (`ms`), status (`normal` / `low` / `degraded`), and calibrated timestamp (`TIMESTAMP`). Archives up to **1,460** cranking curves (~2 years at 2 starts/day) in `.storage/` (outside the Recorder DB) and exports JSON snapshots to `/config/www/bm6_pro/`.
 - **Hardware Replacement Reconfigure Flow:** Swap a faulty BM6 unit in-place without losing entity IDs, Recorder history, Long-Term Statistics, or archived cranking curves.
 - **Battery Chemistry Profiles:** Supports **Standard Lead-Acid**, **AGM**, **EFB**, **GEL**, **Lithium (LiFePO4)**, and **Custom** voltage curves, with selectable native BM6 SoC or voltage-mapped SoC.
+- **Native Home Assistant Device Triggers (`device_trigger.py`):** Create UI automations directly from any BM6 vehicle device (*Battery requires charging*, *Charge urgent*, *Damage risk*, *Returned to OK*, *Degraded cranking (Weak CCA)*, *Vehicle returned / went away*) with optional `for` duration support.
 
 ---
 
@@ -30,7 +31,7 @@ When at least one BM6 sensor is configured, **BM6 Pro** automatically appears in
 - **Fleet Summary Bar:** Instant counts of total vehicles, in-range, actively charging, and requiring attention.
 - **4-Color Traffic-Light Banner:** Green (`OK`), Yellow (`Charge Recommended`), Red (`Charge ASAP`), Purple (`Damage Risk`) with reason tags and proactive ETA estimates.
 - **Chemistry-Calibrated Voltage Gauge:** Colored arc zones mapped dynamically to each vehicle's exact battery profile (`Lead-Acid`, `AGM`, `EFB`, `GEL`, `LiFePO4`, `Custom`), alongside SoC, Temperature, State, and Drift/Lockout guard.
-- **Interactive Voltage Trend (`24h / 7d / 30d`):** Queries Home Assistant Recorder/LTS (`5-minute` / `hourly` mean + min–max envelope) with Yellow/Red threshold guides.
+- **Interactive Adaptive Voltage Trend (`1h / 12h / 24h / 7d / 30d / All / Custom`):** Automatically switches between raw Recorder states (`<= 6h` for exact per-poll precision), `5-minute` stats (`<= 48h`), `hourly` LTS (`<= 45d`), and `daily`/`weekly` LTS (`All`), with gap segmentation and Yellow/Red threshold guides.
 - **Interactive 100 Hz Cranking Waveform:** Plots the captured starter voltage dip (`10 ms/sample`), highlights the minimum voltage, and lets you browse archived cranking events.
 
 *Tip:* To hide the sidebar entry for an individual user account, press and hold the Home Assistant sidebar header (or go to **Profile → Change the order and hide items from the sidebar**).
@@ -119,7 +120,7 @@ Or add manually in HACS:
 1. Open **HACS** in Home Assistant.
 2. Open the top-right menu (`⋮`) → **Custom repositories**.
 3. Add `https://github.com/ilVolpi/bm6-pro` with category **Integration**.
-4. Search for **BM6 Pro Battery Monitor**, install it (enable *Show beta versions* for pre-releases if needed), and restart Home Assistant.
+4. Search for **BM6 Pro Battery Monitor**, install it, and restart Home Assistant.
 
 ### Option 2: Manual Installation
 1. Copy `custom_components/bm6_pro` into your Home Assistant `/config/custom_components/` directory.

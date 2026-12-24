@@ -259,6 +259,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._manual_sync_lock = asyncio.Lock()
         self._manual_sync_pending: bool = False
         self._last_poll_skipped_reason: str | None = None
+        self._active_poll_phase: str | None = None
+        self.next_poll_at: datetime | None = None
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
         self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
         self._poll_done_event = asyncio.Event()
@@ -1005,6 +1007,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if not online_now:
             if self.scanner_online:
                 self.scanner_online = False
+                self.next_poll_at = None
                 _LOGGER.warning(
                     "%s (%s): BLE scanner %s offline — freezing presence (entities set unavailable)",
                     self.vehicle_name,
@@ -1051,6 +1054,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if self.is_in_box and elapsed > self.away_timeout:
             self.is_in_box = False
             self.last_departed = now
+            self.next_poll_at = None
             _LOGGER.info(
                 "%s (%s) marked away (no BLE signal for %ds, scanner=%s online)",
                 self.vehicle_name,
@@ -1149,8 +1153,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._last_poll_skipped_reason = None
 
         self._poll_done_event.clear()
+        self._active_poll_phase = "queued"
         try:
             async with self.get_ble_semaphore():
+                self._active_poll_phase = "polling"
                 # Snapshot pending history parameters AFTER acquiring the shared BLE semaphore so
                 # any manual Sync Now queued while waiting is picked up immediately instead of dropped.
                 seq_started = self._pending_history_seq
@@ -1418,6 +1424,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
             return telemetry
         finally:
+            self._active_poll_phase = None
+            if self.update_interval and self.is_in_box and self.scanner_online:
+                self.next_poll_at = dt_util.utcnow() + self.update_interval
+            else:
+                self.next_poll_at = None
             self._poll_done_event.set()
 
     async def _async_get_existing_statistic_hours(
@@ -1921,6 +1932,31 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if v25 is not None and v25 < float(prof["asap"]):
             return "low"
         return "resting"
+
+    def get_poll_status(self) -> dict[str, Any]:
+        """Return live polling phase and next scheduled poll timestamp for UI countdown."""
+        scan_interval_s = (
+            int(self.update_interval.total_seconds())
+            if self.update_interval
+            else DEFAULT_SCAN_INTERVAL
+        )
+        if not self.scanner_online or not self.is_in_box:
+            phase = "paused"
+            next_at = None
+        elif self._active_poll_phase in ("queued", "polling"):
+            phase = self._active_poll_phase
+            next_at = None
+        else:
+            phase = "countdown"
+            next_dt = self.next_poll_at
+            if next_dt is None and self.last_poll_success is not None and self.update_interval:
+                next_dt = dt_util.as_utc(self.last_poll_success) + self.update_interval
+            next_at = dt_util.as_utc(next_dt).isoformat() if next_dt is not None else None
+        return {
+            "scan_interval_s": scan_interval_s,
+            "poll_phase": phase,
+            "next_poll_at": next_at,
+        }
 
     def async_shutdown_listeners(self) -> None:
         """Unsubscribe BLE callbacks and timers."""

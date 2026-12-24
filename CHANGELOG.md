@@ -2,6 +2,22 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.8.0] - 2026-12-24
+### Added
+- **Extended Adaptive Voltage History Ranges (`frontend.py`, `bm6-pro-panel.js`):** Added **`1h`**, **`12h`**, **`24h`**, **`7d`**, **`30d`**, **`All`**, and **`Custom`** (quick relative *Last N min/hours/days* and absolute *From → To* `datetime-local` pickers). `bm6_pro/history` automatically selects the optimal Recorder source: raw states (`<= 6h`, handling steady-state continuation and native `unavailable` breaks), `5minute` stats (`<= 48h`), `hour` LTS (`<= 45d`), and `day`/`week` LTS (`All` / long custom spans).
+- **Live Radial SVG Poll Countdown Ring (`coordinator.py`, `frontend.py`, `bm6-pro-panel.js`):** Added a lightweight `15 px` radial SVG countdown indicator next to the `Live` badge showing time remaining to the next BLE poll (`mm:ss`) plus real-time `queued` (waiting on shared BLE semaphore) and `polling` states. Updates **in-place** every second with server clock-skew compensation (`server_now`) and zero full-card re-renders.
+- **Native Home Assistant Device Triggers (`device_trigger.py`, `strings.json`, `translations/`):** Exposed 7 localized (EN/IT) UI device triggers on every BM6 vehicle (*Battery requires charging (Yellow)*, *Charge urgent (Red)*, *Damage risk (Purple)*, *Returned to healthy (OK)*, *Degraded engine cranking (Weak CCA)*, *Vehicle returned in range*, *Vehicle went away*) with optional `for` duration support on state triggers.
+### Changed
+- **Recalibrated Lead-Acid / EFB / AGM / GEL Advisory Thresholds (`const.py`, `config_flow.py`):** Raised lead-acid resting `@ 25 °C` thresholds by `+0.05 V` to match modern Ca-Ca / EFB / AGM electrochemical curves (Yellow `~70–75%` SoC preventive anti-sulfation zone, Red `~50–55%`, Purple `~32–34%`):
+  - **Lead-Acid:** `12.40 / 12.25 / 12.10 V` (was `12.35 / 12.20 / 12.05 V`)
+  - **EFB:** `12.45 / 12.30 / 12.15 V` (was `12.40 / 12.25 / 12.10 V`)
+  - **AGM / GEL:** `12.50 / 12.35 / 12.15 V` (was `12.45 / 12.30 / 12.15 V`)
+  - **LiFePO4:** unchanged (`12.90 / 12.70 / 12.40 V`)
+- **Faster Standby Drift Calibration (`const.py`):** Reduced `DRIFT_SLOW_MIN_SPAN_S` from `48 h` to **`24 h`** (and `DRIFT_SLOW_MIN_SAMPLES` from `12` to `8`) so stationary vehicles leave `Calibrating` and report daily standby drift after 1 day instead of 2.
+### Fixed
+- **Mobile Android Header Overlap & Bottom Navigation Safe Area (`bm6-pro-panel.js`):** Moved history range controls out of the sticky topbar into a dedicated scrollable `.range-bar` above the fleet summary, replaced the rigid `56 px` topbar height with `min-height: 56px` + `env(safe-area-inset-top)`, and added `env(safe-area-inset-bottom)` padding to `.content` so the Android Companion App navigation bar no longer overlaps the last card.
+- **Right-Edge Double-Break Artifact on Partial-Hour `No data` Gaps (`bm6-pro-panel.js`):** Tightened explicit gap break checks to measure actual interval overlap (`Math.min(g.end_ms, p.t) - Math.max(g.start_ms, prev.t) >= periodMs`), added leading-gap shading when a gap covers the left edge of the window, and prevented false trailing gaps when viewing archived past custom windows while the vehicle is currently Away.
+
 ## [0.7.3] - 2026-12-24
 ### Fixed
 - **Segmented `Voltage History` Chart & Honest Gap Visualization (`frontend.py`, `bm6-pro-panel.js`):** The SVG voltage chart now splits data into contiguous segments whenever timestamp jumps exceed `2.5×` the statistics period (or cross a tracked unfilled gap), rendering shaded dashed `No data` regions instead of bridging missing intervals with straight lines.

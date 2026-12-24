@@ -178,7 +178,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = BM6ProCoordinator(hass, entry)
     domain_data[entry.entry_id] = coordinator
     _register_services(hass)
-    await async_register_frontend(hass, str(domain_data.get("_version", "0.7.3")))
+    await async_register_frontend(hass, str(domain_data.get("_version", "0.8.0")))
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
 
     # v0.6.0 migration: remove deprecated redundant binary sensors superseded by 4-level Battery Advisory

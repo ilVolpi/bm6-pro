@@ -123,5 +123,16 @@
         "name": "BLE Signal (RSSI)"
       }
     }
+  },
+  "device_automation": {
+    "trigger_type": {
+      "advisory_charge_recommended": "Battery requires charging (Yellow)",
+      "advisory_charge_asap": "Battery charge urgent (Red)",
+      "advisory_damage_risk": "Battery damage risk (Purple)",
+      "advisory_ok": "Battery returned to healthy (OK)",
+      "cranking_degraded": "Degraded engine cranking (Weak CCA)",
+      "vehicle_returned": "Vehicle returned in range",
+      "vehicle_away": "Vehicle went away"
+    }
   }
 }

@@ -57,10 +57,10 @@ _LOGGER = logging.getLogger(__name__)
 _MAC_RE = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
 
 BATTERY_TYPE_OPTIONS = {
-    BATTERY_TYPE_LEAD_ACID: "Standard Lead-Acid 12V (Yellow <12.35 V / Red <12.20 V)",
-    BATTERY_TYPE_AGM: "AGM Battery (Yellow <12.45 V / Red <12.30 V)",
-    BATTERY_TYPE_EFB: "EFB Battery (Yellow <12.40 V / Red <12.25 V)",
-    BATTERY_TYPE_GEL: "GEL Battery (Yellow <12.45 V / Red <12.30 V)",
+    BATTERY_TYPE_LEAD_ACID: "Standard Lead-Acid 12V (Yellow <12.40 V / Red <12.25 V)",
+    BATTERY_TYPE_AGM: "AGM Battery (Yellow <12.50 V / Red <12.35 V)",
+    BATTERY_TYPE_EFB: "EFB Battery (Yellow <12.45 V / Red <12.30 V)",
+    BATTERY_TYPE_GEL: "GEL Battery (Yellow <12.50 V / Red <12.35 V)",
     BATTERY_TYPE_LITHIUM: "Lithium LiFePO4 12V (Yellow <12.90 V / Red <12.70 V)",
     BATTERY_TYPE_CUSTOM: "Custom Battery Curve",
 }
