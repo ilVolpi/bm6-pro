@@ -63,6 +63,8 @@ from .const import (
     ADVISORY_YELLOW_TO_RED_HOURS,
     BATTERY_PROFILES,
     BATTERY_TYPE_CUSTOM,
+    BLE_POST_ERROR_COOLDOWN_S,
+    BLE_POST_POLL_COOLDOWN_S,
     CONF_AWAY_TIMEOUT,
     CONF_BATTERY_TYPE,
     CONF_CUSTOM_V_0,
@@ -115,6 +117,9 @@ from .const import (
     SHARED_BLE_SEMAPHORE_KEY,
     SOC_MODE_VOLTAGE,
     STORAGE_VERSION,
+    UNFILLED_GAP_MAX_ENTRIES,
+    UNFILLED_GAP_MIN_SECONDS,
+    UNFILLED_GAP_RETENTION_DAYS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -168,7 +173,7 @@ def _compute_ols_slope_v_per_h(samples: list[tuple[float, float]]) -> float | No
 
 
 class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
-    """Manages BLE presence, proxy-offline guard, shared semaphore polling, history & cranking."""
+    """Manages BLE presence, proxy-offline guard, per-proxy semaphore polling, history & cranking."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
@@ -227,10 +232,17 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.last_returned: datetime | None = None
         self.rssi: int | None = None
 
+        # Stuck BLE proxy slot diagnostics
+        self._last_connect_error_mono: float | None = None
+        self._last_connect_error_msg: str | None = None
+        self.last_connect_error: str | None = None
+        self.suspected_stuck_proxy_slot: bool = False
+
         # Anti-unavailable, cranking archive & history transfer summary (kept out of Recorder states)
         self.last_valid_telemetry: BM6Telemetry | None = None
         self.last_cranking: CrankingData | None = None
         self.cranking_archive: list[dict[str, Any]] = []
+        self.unfilled_gaps: list[dict[str, Any]] = []
         self.last_poll_success: datetime | None = None
         self.last_history_sync: datetime | None = None
         self.last_raw_dump: datetime | None = None
@@ -255,6 +267,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._manual_sync_lock = asyncio.Lock()
         self._manual_sync_pending: bool = False
         self._last_poll_skipped_reason: str | None = None
+        self._active_poll_phase: str | None = None
+        self.next_poll_at: datetime | None = None
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
         self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
         self._poll_done_event = asyncio.Event()
@@ -398,6 +412,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     [round(ts, 1), round(v, 3)] for ts, v in self._slow_resting_samples[-175:]
                 ],
             },
+            "unfilled_gaps": self.unfilled_gaps,
             "last_cranking": self.last_cranking.to_storage_dict() if self.last_cranking else None,
             "cranking_archive": self.cranking_archive,
         }
@@ -455,6 +470,29 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             if restored is not None:
                 self.last_cranking = restored
 
+        raw_gaps = stored.get("unfilled_gaps")
+        if isinstance(raw_gaps, list) and not self.unfilled_gaps:
+            cutoff = dt_util.utcnow() - timedelta(days=UNFILLED_GAP_RETENTION_DAYS)
+            cleaned_gaps: list[dict[str, Any]] = []
+            for item in raw_gaps:
+                if not isinstance(item, dict):
+                    continue
+                gs = _parse_iso_dt(item.get("start"))
+                ge = _parse_iso_dt(item.get("end"))
+                if gs is None or ge is None:
+                    continue
+                gs_u = dt_util.as_utc(gs)
+                ge_u = dt_util.as_utc(ge)
+                if ge_u > cutoff and (ge_u - gs_u).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                    cleaned_gaps.append(
+                        {
+                            "start": gs_u.isoformat(),
+                            "end": ge_u.isoformat(),
+                            "reason": str(item.get("reason", "unknown")),
+                        }
+                    )
+            self.unfilled_gaps = cleaned_gaps[-UNFILLED_GAP_MAX_ENTRIES:]
+
         raw_analytics = stored.get("analytics")
         if isinstance(raw_analytics, dict):
             if self.last_charging_end is None:
@@ -471,9 +509,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 ADVISORY_DAMAGE_RISK,
             ):
                 self.current_advisory = saved_adv
-                saved_reasons = raw_analytics.get("current_advisory_reasons")
-                if isinstance(saved_reasons, list):
-                    self.current_advisory_reasons = [str(r) for r in saved_reasons]
+            saved_reasons = raw_analytics.get("current_advisory_reasons")
+            if isinstance(saved_reasons, list):
+                self.current_advisory_reasons = [str(r) for r in saved_reasons]
             if not self._fast_resting_samples and isinstance(
                 raw_analytics.get("fast_resting_samples"), list
             ):
@@ -564,6 +602,82 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         """Compute records needed to cover a real absence/downtime plus 1h boundary margin."""
         needed = math.ceil(gap_seconds / HISTORY_STEP_SECONDS) + 35
         return max(10, min(HISTORY_RETURN_MAX_RECORDS, needed))
+
+    def _record_unfilled_gap(
+        self, start: datetime, end: datetime, reason: str
+    ) -> bool:
+        """Record an absence/reset window not covered by flash backfill (merged & pruned)."""
+        gs = dt_util.as_utc(start)
+        ge = dt_util.as_utc(end)
+        if (ge - gs).total_seconds() < UNFILLED_GAP_MIN_SECONDS:
+            return False
+
+        cutoff = dt_util.utcnow() - timedelta(days=UNFILLED_GAP_RETENTION_DAYS)
+        intervals: list[tuple[datetime, datetime, str]] = []
+        for item in self.unfilled_gaps:
+            s0 = _parse_iso_dt(item.get("start"))
+            e0 = _parse_iso_dt(item.get("end"))
+            if s0 is None or e0 is None:
+                continue
+            s0_u, e0_u = dt_util.as_utc(s0), dt_util.as_utc(e0)
+            if e0_u > cutoff and (e0_u - s0_u).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                intervals.append((s0_u, e0_u, str(item.get("reason", "unknown"))))
+        intervals.append((gs, ge, reason))
+        intervals.sort(key=lambda x: x[0])
+
+        merged: list[tuple[datetime, datetime, str]] = []
+        for cur_s, cur_e, cur_r in intervals:
+            if not merged:
+                merged.append((cur_s, cur_e, cur_r))
+                continue
+            prev_s, prev_e, prev_r = merged[-1]
+            if cur_s <= prev_e + timedelta(minutes=5):
+                merged[-1] = (prev_s, max(prev_e, cur_e), cur_r if cur_e >= prev_e else prev_r)
+            else:
+                merged.append((cur_s, cur_e, cur_r))
+
+        self.unfilled_gaps = [
+            {"start": s.isoformat(), "end": e.isoformat(), "reason": r}
+            for s, e, r in merged[-UNFILLED_GAP_MAX_ENTRIES:]
+        ]
+        return True
+
+    def _resolve_unfilled_gaps_with_range(
+        self, covered_start: datetime, covered_end: datetime
+    ) -> bool:
+        """Trim or remove stored unfilled gaps now covered by verified imported flash history."""
+        if not self.unfilled_gaps:
+            return False
+        cs = dt_util.as_utc(covered_start)
+        ce = dt_util.as_utc(covered_end)
+        if ce <= cs:
+            return False
+
+        updated: list[dict[str, Any]] = []
+        changed = False
+        for item in self.unfilled_gaps:
+            s0 = _parse_iso_dt(item.get("start"))
+            e0 = _parse_iso_dt(item.get("end"))
+            if s0 is None or e0 is None:
+                changed = True
+                continue
+            gs, ge = dt_util.as_utc(s0), dt_util.as_utc(e0)
+            r = str(item.get("reason", "unknown"))
+            # No overlap
+            if ce <= gs or cs >= ge:
+                updated.append({"start": gs.isoformat(), "end": ge.isoformat(), "reason": r})
+                continue
+            changed = True
+            # Left remainder
+            if gs < cs and (cs - gs).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                updated.append({"start": gs.isoformat(), "end": cs.isoformat(), "reason": r})
+            # Right remainder
+            if ce < ge and (ge - ce).total_seconds() >= UNFILLED_GAP_MIN_SECONDS:
+                updated.append({"start": ce.isoformat(), "end": ge.isoformat(), "reason": r})
+
+        if changed:
+            self.unfilled_gaps = updated[-UNFILLED_GAP_MAX_ENTRIES:]
+        return changed
 
     def schedule_initial_background_sync(self) -> None:
         """Schedule non-blocking initial live sync; only request history if a real gap occurred."""
@@ -684,7 +798,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         overwrite_existing: bool = False,
         save_raw_dump: bool | None = None,
     ) -> dict[str, Any]:
-        """Force an immediate poll via the shared BLE semaphore and return diagnostic results.
+        """Force an immediate poll via the BLE semaphore and return diagnostic results.
 
         Coalesces duplicate presses (e.g. repeated UI Sync Now button clicks while waiting on
         the BLE semaphore) so identical requests share the in-flight run instead of stacking.
@@ -819,6 +933,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         """Centralize Away -> Home transition so history and cranking are always scheduled."""
         self.is_in_box = True
         self.last_returned = now
+        self.suspected_stuck_proxy_slot = False
+        self._last_connect_error_mono = None
+        self._last_connect_error_msg = None
+        self.last_connect_error = None
         self._fast_resting_samples.clear()
         self._slow_resting_samples.clear()
         self.is_active_discharging = False
@@ -846,6 +964,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self._pending_history_window_start = None
                 self._pending_history_overwrite = False
             self._pending_history_seq += 1
+        else:
+            cursor = self.last_departed or self.last_poll_success or self.last_seen
+            if cursor is not None:
+                self._record_unfilled_gap(cursor, now, "history_sync_disabled")
 
         _LOGGER.info(
             "%s (%s) returned in range (rssi=%s dBm, source=%s): scheduling refresh (history=%d, cranking_check=True)",
@@ -875,6 +997,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if src:
             self.last_scanner_source = src
 
+        self.suspected_stuck_proxy_slot = False
+        self._last_connect_error_mono = None
+        self._last_connect_error_msg = None
+        self.last_connect_error = None
+
         was_offline = not self.scanner_online
         self.scanner_online = True
 
@@ -897,6 +1024,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if not online_now:
             if self.scanner_online:
                 self.scanner_online = False
+                self.next_poll_at = None
                 _LOGGER.warning(
                     "%s (%s): BLE scanner %s offline — freezing presence (entities set unavailable)",
                     self.vehicle_name,
@@ -910,6 +1038,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             # Scanner just recovered: grant a full away_timeout grace window before declaring Away
             self.scanner_online = True
             self._last_seen_monotonic = time.monotonic()
+            self.suspected_stuck_proxy_slot = False
             _LOGGER.info(
                 "%s (%s): BLE scanner %s recovered — resuming presence monitoring",
                 self.vehicle_name,
@@ -929,61 +1058,128 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 delta_mono = max(0.0, time.monotonic() - info.time)
                 self._last_seen_monotonic = info.time
                 self.last_seen = now - timedelta(seconds=delta_mono)
+                self.suspected_stuck_proxy_slot = False
+                self._last_connect_error_mono = None
+                self._last_connect_error_msg = None
+                self.last_connect_error = None
                 if not self.is_in_box and delta_mono < self.away_timeout:
                     self._mark_returned(now, trigger_refresh=True)
-                return
+                    return
 
+        # Never declare Away mid-poll while waiting on the BLE semaphore or talking over GATT
+        if self._active_poll_phase in ("queued", "polling"):
+            return
+
+        now_mono = time.monotonic()
         if self._last_seen_monotonic is not None:
-            elapsed = time.monotonic() - self._last_seen_monotonic
+            elapsed = now_mono - self._last_seen_monotonic
         elif self.last_seen is not None:
             elapsed = (now - self.last_seen).total_seconds()
         else:
-            elapsed = time.monotonic() - self._started_monotonic
+            elapsed = now_mono - self._started_monotonic
 
         if self.is_in_box and elapsed > self.away_timeout:
             self.is_in_box = False
             self.last_departed = now
-            _LOGGER.info(
-                "%s (%s) marked away (no BLE signal for %ds, scanner=%s online)",
-                self.vehicle_name,
-                self.mac,
-                int(elapsed),
-                self.last_scanner_source,
+            self.next_poll_at = None
+
+            err_recent = (
+                self._last_connect_error_mono is not None
+                and (now_mono - self._last_connect_error_mono) <= (self.away_timeout + 90)
             )
+            no_adv_since_err = (
+                self._last_seen_monotonic is None
+                or self._last_connect_error_mono is None
+                or self._last_seen_monotonic <= self._last_connect_error_mono
+            )
+            err_lower = (self._last_connect_error_msg or "").lower()
+            is_stuck_signature = (
+                "disconnected" in err_lower
+                or "esp_gatt_error" in err_lower
+                or "status=133" in err_lower
+            )
+
+            if err_recent and no_adv_since_err and is_stuck_signature:
+                self.suspected_stuck_proxy_slot = True
+                _LOGGER.warning(
+                    "%s (%s) marked away %ds after a BLE disconnect error (%s) with zero advertisements since — "
+                    "possible stuck GATT slot on BLE proxy %s (verify with nRF Connect or ESPHome Bluetooth Proxy diagnostics/reload)",
+                    self.vehicle_name,
+                    self.mac,
+                    int(now_mono - self._last_connect_error_mono),
+                    self._last_connect_error_msg,
+                    self.last_scanner_source,
+                )
+            else:
+                self.suspected_stuck_proxy_slot = False
+                _LOGGER.info(
+                    "%s (%s) marked away (no BLE signal for %ds, scanner=%s online)",
+                    self.vehicle_name,
+                    self.mac,
+                    int(elapsed),
+                    self.last_scanner_source,
+                )
+
             self.hass.async_create_task(self.async_persist_state())
             self.async_set_updated_data(self.last_valid_telemetry)
 
+    def _get_effective_max_concurrent_ble(self) -> int:
+        """Return effective per-proxy BLE concurrency (1 if any vehicle enforces serialization)."""
+        if self.max_concurrent_ble <= 1:
+            return 1
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            val = int(
+                entry.options.get(
+                    CONF_MAX_CONCURRENT_BLE,
+                    entry.data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE),
+                )
+            )
+            if val <= 1:
+                return 1
+        return max(1, min(3, self.max_concurrent_ble))
+
     def get_ble_semaphore(self) -> asyncio.Semaphore:
-        """Return BLE semaphore (shared globally across local BLE integrations when 1 slot is enforced).
+        """Return per-proxy BLE semaphore enabling multi-proxy parallelism while preserving
+        strict serialization with peer integrations (e.g. zoe_obd) on the primary proxy.
 
         Never recreates an active semaphore at runtime to avoid breaking mutual exclusion.
         """
-        any_serialized = self.max_concurrent_ble <= 1
-        if not any_serialized:
-            for entry in self.hass.config_entries.async_entries(DOMAIN):
-                val = int(
-                    entry.options.get(
-                        CONF_MAX_CONCURRENT_BLE,
-                        entry.data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE),
-                    )
-                )
-                if val <= 1:
-                    any_serialized = True
-                    break
+        desired = self._get_effective_max_concurrent_ble()
+        source = self.last_scanner_source or "_default"
 
-        if any_serialized:
-            if SHARED_BLE_SEMAPHORE_KEY not in self.hass.data:
-                self.hass.data[SHARED_BLE_SEMAPHORE_KEY] = asyncio.Semaphore(1)
-            return self.hass.data[SHARED_BLE_SEMAPHORE_KEY]
+        if desired <= 1:
+            # Ensure the canonical shared semaphore exists (used by zoe_obd & single-proxy setups)
+            primary_sem = self.hass.data.get(SHARED_BLE_SEMAPHORE_KEY)
+            if not isinstance(primary_sem, asyncio.Semaphore):
+                primary_sem = asyncio.Semaphore(1)
+                self.hass.data[SHARED_BLE_SEMAPHORE_KEY] = primary_sem
 
-        desired = max(1, min(3, self.max_concurrent_ble))
+            if source == "_default":
+                return primary_sem
+
+            by_source: dict[str, asyncio.Semaphore] = self.hass.data.setdefault(
+                f"{SHARED_BLE_SEMAPHORE_KEY}_by_source", {}
+            )
+            if source not in by_source:
+                # Bind the first seen scanner source to the canonical shared semaphore so
+                # single-proxy deployments stay 100% serialized with peer BLE integrations,
+                # while any 2nd/3rd BLE proxy gets its own independent Semaphore(1).
+                if not by_source:
+                    by_source[source] = primary_sem
+                else:
+                    by_source[source] = asyncio.Semaphore(1)
+            return by_source[source]
+
         domain_data: dict[str, Any] = self.hass.data.setdefault(DOMAIN, {})
-        if "ble_semaphore" not in domain_data:
-            domain_data["ble_semaphore"] = asyncio.Semaphore(desired)
-        return domain_data["ble_semaphore"]
+        per_source: dict[str, asyncio.Semaphore] = domain_data.setdefault(
+            "ble_semaphores_by_source", {}
+        )
+        if source not in per_source:
+            per_source[source] = asyncio.Semaphore(desired)
+        return per_source[source]
 
     async def _async_update_data(self) -> BM6Telemetry | None:
-        """Execute GATT polling controlled by the shared BLE concurrency semaphore."""
+        """Execute GATT polling controlled by the per-proxy BLE concurrency semaphore."""
         await self._async_load_storage()
 
         self.scanner_online = self._check_scanner_online()
@@ -1041,9 +1237,18 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._last_poll_skipped_reason = None
 
         self._poll_done_event.clear()
+        self._active_poll_phase = "queued"
         try:
             async with self.get_ble_semaphore():
-                # Snapshot pending history parameters AFTER acquiring the shared BLE semaphore so
+                self._active_poll_phase = "polling"
+                # Refresh BLEDevice right after acquiring semaphore in case a better proxy appeared
+                fresh_dev = bluetooth.async_ble_device_from_address(
+                    self.hass, self.mac, connectable=True
+                )
+                if fresh_dev is not None:
+                    ble_device = fresh_dev
+
+                # Snapshot pending history parameters AFTER acquiring the BLE semaphore so
                 # any manual Sync Now queued while waiting is picked up immediately instead of dropped.
                 seq_started = self._pending_history_seq
                 records_to_fetch = (
@@ -1100,6 +1305,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     post_ack_wait,
                 )
 
+                def _resolve_ble_device() -> Any:
+                    return (
+                        bluetooth.async_ble_device_from_address(
+                            self.hass, self.mac, connectable=True
+                        )
+                        or ble_device
+                    )
+
+                poll_failed = False
                 try:
                     now = dt_util.utcnow()
                     telemetry = await async_poll_bm6(
@@ -1110,9 +1324,14 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         history_records=records_to_fetch,
                         device_label=self.log_label,
                         keep_raw_history=should_save_raw,
+                        ble_device_callback=_resolve_ble_device,
                     )
                 except Exception as err:  # noqa: BLE001
+                    poll_failed = True
                     self.consecutive_errors += 1
+                    self._last_connect_error_mono = time.monotonic()
+                    self._last_connect_error_msg = str(err)
+                    self.last_connect_error = str(err)
                     _LOGGER.warning(
                         "Polling failed for %s (%s) [attempt %d, rssi=%s dBm, source=%s]: %s",
                         self.vehicle_name,
@@ -1126,11 +1345,19 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         return self.last_valid_telemetry
                     raise UpdateFailed(f"Error reading {self.vehicle_name}: {err}") from err
                 finally:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(
+                        BLE_POST_ERROR_COOLDOWN_S
+                        if poll_failed
+                        else BLE_POST_POLL_COOLDOWN_S
+                    )
 
             self._first_poll_done = True
             self._pending_cranking_check = False
             self.consecutive_errors = 0
+            self.suspected_stuck_proxy_slot = False
+            self._last_connect_error_mono = None
+            self._last_connect_error_msg = None
+            self.last_connect_error = None
             self.last_poll_success = dt_util.utcnow()
             self.last_seen = self.last_poll_success
             self._last_seen_monotonic = time.monotonic()
@@ -1180,6 +1407,13 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             "%s: flash history integrity failed — skipping Recorder import",
                             self.log_label,
                         )
+                        if is_auto_backfill and history_window_start is not None:
+                            if self._record_unfilled_gap(
+                                history_window_start,
+                                self.last_poll_success,
+                                "history_integrity_failed",
+                            ):
+                                await self.async_persist_state()
                         self._pending_history_records = 0
                         self._pending_history_force = False
                         self._pending_history_import = True
@@ -1202,11 +1436,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 if telemetry.history:
                     self.last_history_sync = self.last_poll_success
                     self.last_history_count = len(telemetry.history)
+                    oldest_sample_ts = dt_util.as_utc(telemetry.history[0].timestamp)
+                    newest_sample_ts = dt_util.as_utc(telemetry.history[-1].timestamp)
+                    gap_state_changed = False
+
                     if should_save_raw and telemetry.raw_history_hex:
                         await self._async_save_raw_history_dump(
                             telemetry, self.last_poll_success
                         )
-                        await self.async_persist_state()
+                        gap_state_changed = True
                     if should_import_history:
                         try:
                             imported, skipped = await self._async_import_history_to_recorder(
@@ -1216,6 +1454,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             )
                             self.last_imported_hours = imported
                             self.last_skipped_existing_hours = skipped
+                            if imported > 0 and self._resolve_unfilled_gaps_with_range(
+                                oldest_sample_ts, newest_sample_ts
+                            ):
+                                gap_state_changed = True
                         except Exception as err:  # noqa: BLE001
                             self.last_imported_hours = 0
                             self.last_skipped_existing_hours = 0
@@ -1224,10 +1466,32 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                                 self.log_label,
                                 err,
                             )
-                        await self.async_persist_state()
+                        gap_state_changed = True
                     else:
                         self.last_imported_hours = 0
                         self.last_skipped_existing_hours = 0
+
+                    # Detect flash reset / power-cycle / frozen BM6 leaving an uncovered absence gap
+                    if is_auto_backfill and history_window_start is not None:
+                        ws_utc = dt_util.as_utc(history_window_start)
+                        uncovered_end = min(oldest_sample_ts, self.last_poll_success)
+                        uncovered_s = (uncovered_end - ws_utc).total_seconds()
+                        if uncovered_s >= UNFILLED_GAP_MIN_SECONDS:
+                            if self._record_unfilled_gap(
+                                ws_utc, uncovered_end, "flash_reset_or_truncated"
+                            ):
+                                gap_state_changed = True
+                            _LOGGER.warning(
+                                "%s: flash history did not cover %.1fh of absence (%s -> %s; oldest flash sample=%s) — possible BM6 reset/freeze or power disconnect; marking as data gap",
+                                self.log_label,
+                                uncovered_s / 3600.0,
+                                ws_utc.isoformat(),
+                                uncovered_end.isoformat(),
+                                oldest_sample_ts.isoformat(),
+                            )
+
+                    if gap_state_changed:
+                        await self.async_persist_state()
 
                     stats = telemetry.history_stats
                     _LOGGER.info(
@@ -1240,6 +1504,21 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         should_overwrite_history,
                         stats.elapsed_ms if stats else 0,
                     )
+                elif records_to_fetch > 0 and is_auto_backfill and history_window_start is not None:
+                    ws_utc = dt_util.as_utc(history_window_start)
+                    uncovered_s = (self.last_poll_success - ws_utc).total_seconds()
+                    if uncovered_s >= UNFILLED_GAP_MIN_SECONDS:
+                        if self._record_unfilled_gap(
+                            ws_utc, self.last_poll_success, "no_flash_samples"
+                        ):
+                            await self.async_persist_state()
+                        _LOGGER.warning(
+                            "%s: flash history returned 0 samples for %.1fh absence (%s -> %s) — possible BM6 reset or power disconnect; marking as data gap",
+                            self.log_label,
+                            uncovered_s / 3600.0,
+                            ws_utc.isoformat(),
+                            self.last_poll_success.isoformat(),
+                        )
 
             # Free large decrypted hex payload from RAM once archival save is complete
             telemetry.raw_history_hex = None
@@ -1258,6 +1537,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
             return telemetry
         finally:
+            self._active_poll_phase = None
+            if self.update_interval and self.is_in_box and self.scanner_online:
+                self.next_poll_at = dt_util.utcnow() + self.update_interval
+            else:
+                self.next_poll_at = None
             self._poll_done_event.set()
 
     async def _async_get_existing_statistic_hours(
@@ -1320,11 +1604,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
         Returns (imported_hours, skipped_existing_hours).
         Protects existing live Recorder hours by:
-          - skipping the ongoing current hour (`hour_start >= current_hour_start`)
-          - skipping the oldest truncated boundary hour if the dump starts past minute 4
-          - requiring at least HISTORY_MIN_SAMPLES_PER_HOUR (20/30) samples per bucket
-          - restricting to hours overlapping `window_start` when known (Away -> Home / downtime gap)
-          - skipping hours already present in Recorder LTS unless `overwrite_existing=True`
+        - skipping the ongoing current hour (`hour_start >= current_hour_start`)
+        - skipping the oldest truncated boundary hour if the dump starts past minute 4
+        - requiring at least HISTORY_MIN_SAMPLES_PER_HOUR (20/30) samples per bucket
+        - restricting to hours overlapping `window_start` when known (Away -> Home / downtime gap)
+        - skipping hours already present in Recorder LTS unless `overwrite_existing=True`
         """
         if not samples:
             return 0, 0
@@ -1593,7 +1877,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.fast_slope_v_per_h = fast_slope
         self.is_active_discharging = active_discharging
 
-        # 3. Slow standby drift window (hourly resting samples over 2-7 days, excluded during lockout)
+        # 3. Slow standby drift window (hourly resting samples over 1-7 days, excluded during lockout)
         if not self.post_charge_lockout:
             if (
                 not self._slow_resting_samples
@@ -1671,15 +1955,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             if eta_to_damage is not None and eta_to_damage <= ADVISORY_PROACTIVE_RED_ETA_H:
                 if rank < 2:
                     rank = 2
-                reasons.append("active_discharge_eta_under_12h")
+                    reasons.append("active_discharge_eta_under_12h")
             elif eta_to_charge is not None and eta_to_charge <= ADVISORY_PROACTIVE_YELLOW_ETA_H:
                 if rank < 1:
                     rank = 1
-                reasons.append("active_discharge_eta_under_24h")
+                    reasons.append("active_discharge_eta_under_24h")
         elif slow_slope is not None and eta_to_charge is not None and eta_to_charge <= ADVISORY_PROACTIVE_YELLOW_ETA_H:
             if rank < 1:
                 rank = 1
-            reasons.append("projected_charge_within_24h")
+                reasons.append("projected_charge_within_24h")
 
         # 7. Persistent time-in-state escalation (48 h Yellow -> Red, 24 h Red -> Purple)
         if rank >= 1:
@@ -1762,6 +2046,31 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             return "low"
         return "resting"
 
+    def get_poll_status(self) -> dict[str, Any]:
+        """Return live polling phase and next scheduled poll timestamp for UI countdown."""
+        scan_interval_s = (
+            int(self.update_interval.total_seconds())
+            if self.update_interval
+            else DEFAULT_SCAN_INTERVAL
+        )
+        if not self.scanner_online or not self.is_in_box:
+            phase = "paused"
+            next_at = None
+        elif self._active_poll_phase in ("queued", "polling"):
+            phase = self._active_poll_phase
+            next_at = None
+        else:
+            phase = "countdown"
+            next_dt = self.next_poll_at
+            if next_dt is None and self.last_poll_success is not None and self.update_interval:
+                next_dt = dt_util.as_utc(self.last_poll_success) + self.update_interval
+            next_at = dt_util.as_utc(next_dt).isoformat() if next_dt is not None else None
+        return {
+            "scan_interval_s": scan_interval_s,
+            "poll_phase": phase,
+            "next_poll_at": next_at,
+        }
+
     def async_shutdown_listeners(self) -> None:
         """Unsubscribe BLE callbacks and timers."""
         if self._unsub_adv:
@@ -1773,3 +2082,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if self._unsub_stop:
             self._unsub_stop()
             self._unsub_stop = None
+        if (
+            self._active_manual_sync_task is not None
+            and not self._active_manual_sync_task.done()
+        ):
+            self._active_manual_sync_task.cancel()

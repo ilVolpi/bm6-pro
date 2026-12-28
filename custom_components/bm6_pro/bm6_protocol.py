@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import logging
@@ -10,6 +11,7 @@ import time
 from typing import Any
 
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -212,17 +214,18 @@ class BM6Telemetry:
     raw_history_hex: str | None = None
 
 
+_BM6_AES_CIPHER = Cipher(algorithms.AES(BM6_AES_KEY), modes.ECB())
+
+
 def _encrypt_block(plain: bytes) -> bytes:
-    cipher = Cipher(algorithms.AES(BM6_AES_KEY), modes.ECB())
-    encryptor = cipher.encryptor()
+    encryptor = _BM6_AES_CIPHER.encryptor()
     return encryptor.update(plain) + encryptor.finalize()
 
 
 def _decrypt_blocks(raw: bytearray | bytes) -> bytes:
     if len(raw) == 0 or len(raw) % 16 != 0:
         return bytes(raw)
-    cipher = Cipher(algorithms.AES(BM6_AES_KEY), modes.ECB())
-    decryptor = cipher.decryptor()
+    decryptor = _BM6_AES_CIPHER.decryptor()
     return decryptor.update(bytes(raw)) + decryptor.finalize()
 
 
@@ -391,11 +394,18 @@ def _parse_history_hex(
     usable_len = (len(payload) // 8) * 8
     raw_payload_bytes = len(payload) // 2
 
-    # Detect erased flash boundary (4+ consecutive 0xFFFFFFFF words) & ring-buffer wrap-around
+    # Detect erased flash boundary (4+ consecutive 0xFFFFFFFF words, 4-byte word aligned) & ring-buffer wrap-around
     first_ff_record: int | None = None
-    ff_run_pos = payload.find("ffffffff" * 4)
-    if ff_run_pos != -1 and ff_run_pos % 8 == 0:
-        first_ff_record = ff_run_pos // 8
+    ff_marker = "ffffffff" * 4
+    ff_search_pos = 0
+    while True:
+        ff_run_pos = payload.find(ff_marker, ff_search_pos)
+        if ff_run_pos == -1:
+            break
+        if ff_run_pos % 8 == 0:
+            first_ff_record = ff_run_pos // 8
+            break
+        ff_search_pos = ff_run_pos + 1
 
     parse_limit_len = usable_len
     if (
@@ -510,9 +520,11 @@ async def async_poll_bm6(
     timeout: float = 10.0,
     device_label: str | None = None,
     keep_raw_history: bool = False,
+    ble_device_callback: Callable[[], BLEDevice | None] | None = None,
 ) -> BM6Telemetry:
     """Execute a complete GATT polling session with a BM6 sensor."""
     label = device_label or ble_device.address
+    disconnected_event = asyncio.Event()
     info_event = asyncio.Event()
     ping_event = asyncio.Event()
     mode_event = asyncio.Event()
@@ -535,6 +547,42 @@ async def async_poll_bm6(
     crank_hex_parts: list[str] = []
     collecting_crank = False
     live_packet: bytes | None = None
+
+    def _on_disconnect(_client: Any) -> None:
+        disconnected_event.set()
+
+    async def _wait_event(event: asyncio.Event, wait_timeout: float) -> None:
+        """Wait for an event while failing fast if the BLE link drops mid-session."""
+        if event.is_set():
+            return
+        if disconnected_event.is_set():
+            raise BleakError(f"[{label}] Disconnected mid-session")
+
+        ev_task = asyncio.create_task(event.wait())
+        disc_task = asyncio.create_task(disconnected_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (ev_task, disc_task),
+                timeout=wait_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if event.is_set():
+                return
+            if disconnected_event.is_set():
+                raise BleakError(f"[{label}] Disconnected mid-session")
+            if not done:
+                raise TimeoutError()
+        except BaseException:
+            for task in (ev_task, disc_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(ev_task, disc_task, return_exceptions=True)
+            raise
 
     def _on_notify(_sender: Any, data: bytearray) -> None:
         nonlocal device_flag, info_hex, ping_hex, mode_hex
@@ -617,6 +665,8 @@ async def async_poll_bm6(
             _LOGGER.debug("[%s] Unhandled BM6 frame: %s", label, hex_str)
 
     async def _send(client: BleakClientWithServiceCache, cmd: bytes) -> None:
+        if disconnected_event.is_set():
+            raise BleakError(f"[{label}] Disconnected before write")
         await client.write_gatt_char(UUID_CHAR_WRITE, _encrypt_block(cmd), response=False)
 
     async def _fetch_history_once(
@@ -649,13 +699,25 @@ async def async_poll_bm6(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"exceeded max total timeout ({max_total_s:.0f}s)")
-                await asyncio.wait_for(
-                    history_chunk_event.wait(),
-                    timeout=min(inactivity_s, remaining),
+                await _wait_event(
+                    history_chunk_event,
+                    min(inactivity_s, remaining),
                 )
                 history_chunk_event.clear()
             elapsed_ms = round((time.monotonic() - t_start) * 1000)
             return list(history_hex_parts), history_ack_count, True, elapsed_ms
+        except BleakError:
+            elapsed_ms = round((time.monotonic() - t_start) * 1000)
+            _LOGGER.debug(
+                "[%s] Disconnected reading flash history count=%d after %dms (ack=%s ack_count=%s chunks=%d)",
+                label,
+                count,
+                elapsed_ms,
+                history_ack_seen,
+                history_ack_count,
+                len(history_hex_parts),
+            )
+            raise
         except (asyncio.TimeoutError, TimeoutError):
             elapsed_ms = round((time.monotonic() - t_start) * 1000)
             _LOGGER.debug(
@@ -676,7 +738,9 @@ async def async_poll_bm6(
         BleakClientWithServiceCache,
         ble_device,
         ble_device.address,
+        disconnected_callback=_on_disconnect,
         max_attempts=2,
+        ble_device_callback=ble_device_callback,
     )
 
     try:
@@ -690,7 +754,7 @@ async def async_poll_bm6(
 
         # 1. Info
         await _send(client, CMD_INFO)
-        await asyncio.wait_for(info_event.wait(), timeout=2.5)
+        await _wait_event(info_event, 2.5)
         _LOGGER.debug(
             "[%s] d15501 raw=%s device_flag=0x%02x",
             label,
@@ -702,7 +766,7 @@ async def async_poll_bm6(
         if history_records > 0:
             await asyncio.sleep(0.25)
         await _send(client, CMD_PING)
-        await asyncio.wait_for(ping_event.wait(), timeout=2.5)
+        await _wait_event(ping_event, 2.5)
         if history_records > 0:
             _LOGGER.debug("[%s] d15502 raw=%s", label, ping_hex)
             await asyncio.sleep(0.08)
@@ -711,7 +775,7 @@ async def async_poll_bm6(
         cmd_mode = bytes([0xD1, 0x55, 0x08, device_flag]) + b"\x00" * 12
         await _send(client, cmd_mode)
         try:
-            await asyncio.wait_for(mode_event.wait(), timeout=1.5)
+            await _wait_event(mode_event, 1.5)
             if history_records > 0:
                 _LOGGER.debug("[%s] d15508 raw=%s", label, mode_hex)
         except (asyncio.TimeoutError, TimeoutError):
@@ -855,15 +919,13 @@ async def async_poll_bm6(
             await _send(client, CMD_CRANKING)
 
             try:
-                await asyncio.wait_for(crank_ack_event.wait(), timeout=1.5)
+                await _wait_event(crank_ack_event, 1.5)
             except (asyncio.TimeoutError, TimeoutError):
                 pass
 
             if not crank_started_event.is_set():
                 try:
-                    await asyncio.wait_for(
-                        crank_started_event.wait(), timeout=cranking_post_ack_timeout
-                    )
+                    await _wait_event(crank_started_event, cranking_post_ack_timeout)
                 except (asyncio.TimeoutError, TimeoutError):
                     _LOGGER.debug(
                         "[%s] d15503: no stored cranking curve after ACK (ack=%s)",
@@ -873,7 +935,7 @@ async def async_poll_bm6(
 
             if crank_started_event.is_set():
                 try:
-                    await asyncio.wait_for(crank_done_event.wait(), timeout=4.5)
+                    await _wait_event(crank_done_event, 4.5)
                     if crank_hex_parts:
                         cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
                         if cranking_data is not None:
@@ -887,16 +949,16 @@ async def async_poll_bm6(
         # 6. Live telemetry (also handle a spontaneous live cranking push if engine starts mid-poll)
         await _send(client, CMD_LIVE)
         try:
-            await asyncio.wait_for(live_event.wait(), timeout=timeout)
+            await _wait_event(live_event, timeout)
         except (asyncio.TimeoutError, TimeoutError):
             if crank_started_event.is_set() and not crank_done_event.is_set():
-                await asyncio.wait_for(crank_done_event.wait(), timeout=4.5)
-            if cranking_data is None and crank_done_event.is_set() and crank_hex_parts:
-                cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
-                if cranking_data is not None:
-                    _assign_cranking_timestamp(cranking_data, reference_time, None)
+                await _wait_event(crank_done_event, 4.5)
+                if cranking_data is None and crank_done_event.is_set() and crank_hex_parts:
+                    cranking_data = _parse_cranking_hex("".join(crank_hex_parts))
+                    if cranking_data is not None:
+                        _assign_cranking_timestamp(cranking_data, reference_time, None)
                 await _send(client, CMD_LIVE)
-                await asyncio.wait_for(live_event.wait(), timeout=timeout)
+                await _wait_event(live_event, timeout)
             else:
                 raise
 
@@ -936,11 +998,14 @@ async def async_poll_bm6(
             raw_history_hex=raw_history_hex,
         )
     finally:
+        if getattr(client, "is_connected", False) and not disconnected_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    client.stop_notify(UUID_CHAR_NOTIFY), timeout=2.0
+                )
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            await client.stop_notify(UUID_CHAR_NOTIFY)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            await client.disconnect()
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
         except Exception:  # noqa: BLE001
             pass

@@ -2,6 +2,46 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.8.2] - 2026-12-28
+### Improved
+- **BLE Proxy Connection Hardening (`bm6_protocol.py`, `coordinator.py`, `const.py`):**
+  - Passed dynamic `ble_device_callback` into `bleak_retry_connector.establish_connection()` and refreshed `BLEDevice` right after acquiring the BLE semaphore so retries pick up fresh advertisements and fail over across multiple ESPHome Bluetooth Proxies.
+  - Added `disconnected_callback` fail-fast handling across all GATT waits plus bounded teardown timeouts (`stop_notify` 2 s, `disconnect` 5 s) so mid-session drops never stall the BLE semaphore.
+  - Added adaptive post-poll cooldown (`0.5 s` after success, `2.0 s` after connection errors) to allow ESP-IDF Bluedroid HCI/L2CAP cleanup before the next queued vehicle connects.
+- **Per-Proxy BLE Semaphore (`coordinator.py`):**
+  - Scoped BLE semaphores per scanner `source` for true multi-proxy parallelism while binding the primary proxy to `box_ble_shared_semaphore` to preserve serialization with peer BLE integrations (e.g. `zoe_obd`).
+- **Active-Poll Presence Guard & Stuck Proxy Slot Diagnostics (`coordinator.py`, `binary_sensor.py`):**
+  - Prevented mid-poll `Away` transitions while queued or polling over GATT.
+  - Added `WARNING` detection and `suspected_stuck_proxy_slot` / `consecutive_errors` / `last_connect_error` attributes on `Presence` when a vehicle goes `Away` right after a `Disconnected` / `ESP_GATT_ERROR` (`status=133`) failure with zero subsequent advertisements.
+
+## [0.8.1] - 2026-12-24
+### Fixed
+- **Desktop Card Grid Overflow & Responsive Container Queries (`bm6-pro-panel.js`):** Restored the 3-column desktop card layout (`minmax(min(100%, 420px), 1fr)`) so KPI boxes (`Temperature`, `Trend / Guard`) no longer overflow the right border of vehicle cards on desktop screens, and added CSS Container Queries (`container-type: inline-size`, `@container (max-width: 410px)` + `minmax(0, 1fr)` / `min-width: 0` guards) so cards cleanly stack gauge and KPIs at any split-window or tablet width.
+- **Range Bar `Custom` Button Open State (`bm6-pro-panel.js`):** Separated the open-drawer state (`.open`, subtle tinted border) from the active applied range (`.active`, solid primary fill) so opening the `Custom` picker no longer highlights two range buttons simultaneously.
+
+## [0.8.0] - 2026-12-24
+### Added
+- **Extended Adaptive Voltage History Ranges (`frontend.py`, `bm6-pro-panel.js`):** Added **`1h`**, **`12h`**, **`24h`**, **`7d`**, **`30d`**, **`All`**, and **`Custom`** (quick relative *Last N min/hours/days* and absolute *From → To* `datetime-local` pickers). `bm6_pro/history` automatically selects the optimal Recorder source: raw states (`<= 6h`, handling steady-state continuation and native `unavailable` breaks), `5minute` stats (`<= 48h`), `hour` LTS (`<= 45d`), and `day`/`week` LTS (`All` / long custom spans).
+- **Live Radial SVG Poll Countdown Ring (`coordinator.py`, `frontend.py`, `bm6-pro-panel.js`):** Added a lightweight `15 px` radial SVG countdown indicator next to the `Live` badge showing time remaining to the next BLE poll (`mm:ss`) plus real-time `queued` (waiting on shared BLE semaphore) and `polling` states. Updates **in-place** every second with server clock-skew compensation (`server_now`) and zero full-card re-renders.
+- **Native Home Assistant Device Triggers (`device_trigger.py`, `strings.json`, `translations/`):** Exposed 7 localized (EN/IT) UI device triggers on every BM6 vehicle (*Battery requires charging (Yellow)*, *Charge urgent (Red)*, *Damage risk (Purple)*, *Returned to healthy (OK)*, *Degraded engine cranking (Weak CCA)*, *Vehicle returned in range*, *Vehicle went away*) with optional `for` duration support on state triggers.
+### Changed
+- **Recalibrated Lead-Acid / EFB / AGM / GEL Advisory Thresholds (`const.py`, `config_flow.py`):** Raised lead-acid resting `@ 25 °C` thresholds by `+0.05 V` to match modern Ca-Ca / EFB / AGM electrochemical curves (Yellow `~70–75%` SoC preventive anti-sulfation zone, Red `~50–55%`, Purple `~32–34%`):
+  - **Lead-Acid:** `12.40 / 12.25 / 12.10 V` (was `12.35 / 12.20 / 12.05 V`)
+  - **EFB:** `12.45 / 12.30 / 12.15 V` (was `12.40 / 12.25 / 12.10 V`)
+  - **AGM / GEL:** `12.50 / 12.35 / 12.15 V` (was `12.45 / 12.30 / 12.15 V`)
+  - **LiFePO4:** unchanged (`12.90 / 12.70 / 12.40 V`)
+- **Faster Standby Drift Calibration (`const.py`):** Reduced `DRIFT_SLOW_MIN_SPAN_S` from `48 h` to **`24 h`** (and `DRIFT_SLOW_MIN_SAMPLES` from `12` to `8`) so stationary vehicles leave `Calibrating` and report daily standby drift after 1 day instead of 2.
+### Fixed
+- **Mobile Android Header Overlap & Bottom Navigation Safe Area (`bm6-pro-panel.js`):** Moved history range controls out of the sticky topbar into a dedicated scrollable `.range-bar` above the fleet summary, replaced the rigid `56 px` topbar height with `min-height: 56px` + `env(safe-area-inset-top)`, and added `env(safe-area-inset-bottom)` padding to `.content` so the Android Companion App navigation bar no longer overlaps the last card.
+- **Right-Edge Double-Break Artifact on Partial-Hour `No data` Gaps (`bm6-pro-panel.js`):** Tightened explicit gap break checks to measure actual interval overlap (`Math.min(g.end_ms, p.t) - Math.max(g.start_ms, prev.t) >= periodMs`), added leading-gap shading when a gap covers the left edge of the window, and prevented false trailing gaps when viewing archived past custom windows while the vehicle is currently Away.
+
+## [0.7.3] - 2026-12-24
+### Fixed
+- **Segmented `Voltage History` Chart & Honest Gap Visualization (`frontend.py`, `bm6-pro-panel.js`):** The SVG voltage chart now splits data into contiguous segments whenever timestamp jumps exceed `2.5×` the statistics period (or cross a tracked unfilled gap), rendering shaded dashed `No data` regions instead of bridging missing intervals with straight lines.
+- **Unfilled Gap & BM6 Flash-Reset Detection (`coordinator.py`, `const.py`):** When a vehicle returns after an absence or power-cycle and `d15505` flash history does not cover the expected window (e.g. BM6 firmware freeze/reset, 12 V disconnect, `history_sync` disabled, or transfer failure), BM6 Pro logs an explicit `WARNING`, persists the uncovered window in `.storage/` (`unfilled_gaps`, 35-day retention), filters out any synthetic flat `hold_last` Recorder buckets inside that window in `bm6_pro/history`, and automatically clears the gap if later backfilled by a verified import.
+### Changed
+- **Default `offline_mode` for New Vehicles (`const.py`, `config_flow.py`):** Changed default `Behavior While Away` to **`Show Unavailable while away`** for newly added vehicles so Home Assistant Recorder / Long-Term Statistics never log synthetic flat readings while Away or Proxy Offline. The built-in `BM6 Pro` sidebar panel still displays the last cached reading from `.storage/` in monochrome. Existing entries keep their saved setting and can be switched to `Show Unavailable while away` in Options.
+
 ## [0.7.2] - 2026-12-23
 ### Fixed
 - **Voltage History Chart Accuracy While Away / Offline (`frontend.py`, `bm6-pro-panel.js`):** When `offline_mode: hold_last` keeps sensors available while a vehicle is Away or the BLE proxy is offline, Home Assistant Recorder continues logging synthetic flat statistics. `bm6_pro/history` now trims points strictly at the last real BLE poll timestamp (`data_timestamp`), and the panel plots the full `24h / 7d / 30d` window up to `now` with a shaded dashed trailing gap (`No live data`) instead of drawing a misleading flat line up to the current minute.

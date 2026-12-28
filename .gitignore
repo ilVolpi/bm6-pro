@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# OS & Google Drive desktop metadata
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Home Assistant & BM6 sensitive/binary artifacts (safety net)
+.storage/
+*.pcap
+*.pcapng
+*.json.gz
+*.zip
+
+# Local tests & service directories (excluded from GitHub sync)
+tests/
+.scratch/
