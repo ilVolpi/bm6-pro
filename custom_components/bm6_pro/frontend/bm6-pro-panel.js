@@ -1535,7 +1535,7 @@ class BM6ProPanel extends HTMLElement {
           tip.textContent = `${fmtTooltipDate(best.t, tSpan, isRaw)} · ${best.mean.toFixed(2)}V${rangeTxt}`;
           tip.style.display = "block";
           tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
-        } else {
+        } else if (kind === "crank") {
           const crank = this._getSelectedCrank(vehicle);
           const samples = crank?.samples || [];
           if (samples.length < 2) return;
