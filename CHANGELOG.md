@@ -2,6 +2,18 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.8.2] - 2026-12-28
+### Improved
+- **BLE Proxy Connection Hardening (`bm6_protocol.py`, `coordinator.py`, `const.py`):**
+  - Passed dynamic `ble_device_callback` into `bleak_retry_connector.establish_connection()` and refreshed `BLEDevice` right after acquiring the BLE semaphore so retries pick up fresh advertisements and fail over across multiple ESPHome Bluetooth Proxies.
+  - Added `disconnected_callback` fail-fast handling across all GATT waits plus bounded teardown timeouts (`stop_notify` 2 s, `disconnect` 5 s) so mid-session drops never stall the BLE semaphore.
+  - Added adaptive post-poll cooldown (`0.5 s` after success, `2.0 s` after connection errors) to allow ESP-IDF Bluedroid HCI/L2CAP cleanup before the next queued vehicle connects.
+- **Per-Proxy BLE Semaphore (`coordinator.py`):**
+  - Scoped BLE semaphores per scanner `source` for true multi-proxy parallelism while binding the primary proxy to `box_ble_shared_semaphore` to preserve serialization with peer BLE integrations (e.g. `zoe_obd`).
+- **Active-Poll Presence Guard & Stuck Proxy Slot Diagnostics (`coordinator.py`, `binary_sensor.py`):**
+  - Prevented mid-poll `Away` transitions while queued or polling over GATT.
+  - Added `WARNING` detection and `suspected_stuck_proxy_slot` / `consecutive_errors` / `last_connect_error` attributes on `Presence` when a vehicle goes `Away` right after a `Disconnected` / `ESP_GATT_ERROR` (`status=133`) failure with zero subsequent advertisements.
+
 ## [0.8.1] - 2026-12-24
 ### Fixed
 - **Desktop Card Grid Overflow & Responsive Container Queries (`bm6-pro-panel.js`):** Restored the 3-column desktop card layout (`minmax(min(100%, 420px), 1fr)`) so KPI boxes (`Temperature`, `Trend / Guard`) no longer overflow the right border of vehicle cards on desktop screens, and added CSS Container Queries (`container-type: inline-size`, `@container (max-width: 410px)` + `minmax(0, 1fr)` / `min-width: 0` guards) so cards cleanly stack gauge and KPIs at any split-window or tablet width.

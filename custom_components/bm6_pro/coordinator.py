@@ -63,6 +63,8 @@ from .const import (
     ADVISORY_YELLOW_TO_RED_HOURS,
     BATTERY_PROFILES,
     BATTERY_TYPE_CUSTOM,
+    BLE_POST_ERROR_COOLDOWN_S,
+    BLE_POST_POLL_COOLDOWN_S,
     CONF_AWAY_TIMEOUT,
     CONF_BATTERY_TYPE,
     CONF_CUSTOM_V_0,
@@ -171,7 +173,7 @@ def _compute_ols_slope_v_per_h(samples: list[tuple[float, float]]) -> float | No
 
 
 class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
-    """Manages BLE presence, proxy-offline guard, shared semaphore polling, history & cranking."""
+    """Manages BLE presence, proxy-offline guard, per-proxy semaphore polling, history & cranking."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
@@ -229,6 +231,12 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.last_departed: datetime | None = None
         self.last_returned: datetime | None = None
         self.rssi: int | None = None
+
+        # Stuck BLE proxy slot diagnostics
+        self._last_connect_error_mono: float | None = None
+        self._last_connect_error_msg: str | None = None
+        self.last_connect_error: str | None = None
+        self.suspected_stuck_proxy_slot: bool = False
 
         # Anti-unavailable, cranking archive & history transfer summary (kept out of Recorder states)
         self.last_valid_telemetry: BM6Telemetry | None = None
@@ -501,9 +509,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 ADVISORY_DAMAGE_RISK,
             ):
                 self.current_advisory = saved_adv
-                saved_reasons = raw_analytics.get("current_advisory_reasons")
-                if isinstance(saved_reasons, list):
-                    self.current_advisory_reasons = [str(r) for r in saved_reasons]
+            saved_reasons = raw_analytics.get("current_advisory_reasons")
+            if isinstance(saved_reasons, list):
+                self.current_advisory_reasons = [str(r) for r in saved_reasons]
             if not self._fast_resting_samples and isinstance(
                 raw_analytics.get("fast_resting_samples"), list
             ):
@@ -790,7 +798,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         overwrite_existing: bool = False,
         save_raw_dump: bool | None = None,
     ) -> dict[str, Any]:
-        """Force an immediate poll via the shared BLE semaphore and return diagnostic results.
+        """Force an immediate poll via the BLE semaphore and return diagnostic results.
 
         Coalesces duplicate presses (e.g. repeated UI Sync Now button clicks while waiting on
         the BLE semaphore) so identical requests share the in-flight run instead of stacking.
@@ -925,6 +933,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         """Centralize Away -> Home transition so history and cranking are always scheduled."""
         self.is_in_box = True
         self.last_returned = now
+        self.suspected_stuck_proxy_slot = False
+        self._last_connect_error_mono = None
+        self._last_connect_error_msg = None
         self._fast_resting_samples.clear()
         self._slow_resting_samples.clear()
         self.is_active_discharging = False
@@ -985,6 +996,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if src:
             self.last_scanner_source = src
 
+        self.suspected_stuck_proxy_slot = False
+        self._last_connect_error_mono = None
+        self._last_connect_error_msg = None
+
         was_offline = not self.scanner_online
         self.scanner_online = True
 
@@ -1021,6 +1036,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             # Scanner just recovered: grant a full away_timeout grace window before declaring Away
             self.scanner_online = True
             self._last_seen_monotonic = time.monotonic()
+            self.suspected_stuck_proxy_slot = False
             _LOGGER.info(
                 "%s (%s): BLE scanner %s recovered — resuming presence monitoring",
                 self.vehicle_name,
@@ -1040,62 +1056,127 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 delta_mono = max(0.0, time.monotonic() - info.time)
                 self._last_seen_monotonic = info.time
                 self.last_seen = now - timedelta(seconds=delta_mono)
+                self.suspected_stuck_proxy_slot = False
+                self._last_connect_error_mono = None
+                self._last_connect_error_msg = None
                 if not self.is_in_box and delta_mono < self.away_timeout:
                     self._mark_returned(now, trigger_refresh=True)
-                return
+                    return
 
+        # Never declare Away mid-poll while waiting on the BLE semaphore or talking over GATT
+        if self._active_poll_phase in ("queued", "polling"):
+            return
+
+        now_mono = time.monotonic()
         if self._last_seen_monotonic is not None:
-            elapsed = time.monotonic() - self._last_seen_monotonic
+            elapsed = now_mono - self._last_seen_monotonic
         elif self.last_seen is not None:
             elapsed = (now - self.last_seen).total_seconds()
         else:
-            elapsed = time.monotonic() - self._started_monotonic
+            elapsed = now_mono - self._started_monotonic
 
         if self.is_in_box and elapsed > self.away_timeout:
             self.is_in_box = False
             self.last_departed = now
             self.next_poll_at = None
-            _LOGGER.info(
-                "%s (%s) marked away (no BLE signal for %ds, scanner=%s online)",
-                self.vehicle_name,
-                self.mac,
-                int(elapsed),
-                self.last_scanner_source,
+
+            err_recent = (
+                self._last_connect_error_mono is not None
+                and (now_mono - self._last_connect_error_mono) <= (self.away_timeout + 90)
             )
+            no_adv_since_err = (
+                self._last_seen_monotonic is None
+                or self._last_connect_error_mono is None
+                or self._last_seen_monotonic <= self._last_connect_error_mono
+            )
+            err_lower = (self._last_connect_error_msg or "").lower()
+            is_stuck_signature = (
+                "disconnected" in err_lower
+                or "esp_gatt_error" in err_lower
+                or "status=133" in err_lower
+            )
+
+            if err_recent and no_adv_since_err and is_stuck_signature:
+                self.suspected_stuck_proxy_slot = True
+                _LOGGER.warning(
+                    "%s (%s) marked away %ds after a BLE disconnect error (%s) with zero advertisements since — "
+                    "possible stuck GATT slot on BLE proxy %s (verify with nRF Connect or ESPHome Bluetooth Proxy diagnostics/reload)",
+                    self.vehicle_name,
+                    self.mac,
+                    int(now_mono - self._last_connect_error_mono),
+                    self._last_connect_error_msg,
+                    self.last_scanner_source,
+                )
+            else:
+                self.suspected_stuck_proxy_slot = False
+                _LOGGER.info(
+                    "%s (%s) marked away (no BLE signal for %ds, scanner=%s online)",
+                    self.vehicle_name,
+                    self.mac,
+                    int(elapsed),
+                    self.last_scanner_source,
+                )
+
             self.hass.async_create_task(self.async_persist_state())
             self.async_set_updated_data(self.last_valid_telemetry)
 
+    def _get_effective_max_concurrent_ble(self) -> int:
+        """Return effective per-proxy BLE concurrency (1 if any vehicle enforces serialization)."""
+        if self.max_concurrent_ble <= 1:
+            return 1
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            val = int(
+                entry.options.get(
+                    CONF_MAX_CONCURRENT_BLE,
+                    entry.data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE),
+                )
+            )
+            if val <= 1:
+                return 1
+        return max(1, min(3, self.max_concurrent_ble))
+
     def get_ble_semaphore(self) -> asyncio.Semaphore:
-        """Return BLE semaphore (shared globally across local BLE integrations when 1 slot is enforced).
+        """Return per-proxy BLE semaphore enabling multi-proxy parallelism while preserving
+        strict serialization with peer integrations (e.g. zoe_obd) on the primary proxy.
 
         Never recreates an active semaphore at runtime to avoid breaking mutual exclusion.
         """
-        any_serialized = self.max_concurrent_ble <= 1
-        if not any_serialized:
-            for entry in self.hass.config_entries.async_entries(DOMAIN):
-                val = int(
-                    entry.options.get(
-                        CONF_MAX_CONCURRENT_BLE,
-                        entry.data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE),
-                    )
-                )
-                if val <= 1:
-                    any_serialized = True
-                    break
+        desired = self._get_effective_max_concurrent_ble()
+        source = self.last_scanner_source or "_default"
 
-        if any_serialized:
-            if SHARED_BLE_SEMAPHORE_KEY not in self.hass.data:
-                self.hass.data[SHARED_BLE_SEMAPHORE_KEY] = asyncio.Semaphore(1)
-            return self.hass.data[SHARED_BLE_SEMAPHORE_KEY]
+        if desired <= 1:
+            # Ensure the canonical shared semaphore exists (used by zoe_obd & single-proxy setups)
+            primary_sem = self.hass.data.get(SHARED_BLE_SEMAPHORE_KEY)
+            if not isinstance(primary_sem, asyncio.Semaphore):
+                primary_sem = asyncio.Semaphore(1)
+                self.hass.data[SHARED_BLE_SEMAPHORE_KEY] = primary_sem
 
-        desired = max(1, min(3, self.max_concurrent_ble))
+            if source == "_default":
+                return primary_sem
+
+            by_source: dict[str, asyncio.Semaphore] = self.hass.data.setdefault(
+                f"{SHARED_BLE_SEMAPHORE_KEY}_by_source", {}
+            )
+            if source not in by_source:
+                # Bind the first seen scanner source to the canonical shared semaphore so
+                # single-proxy deployments stay 100% serialized with peer BLE integrations,
+                # while any 2nd/3rd BLE proxy gets its own independent Semaphore(1).
+                if not by_source:
+                    by_source[source] = primary_sem
+                else:
+                    by_source[source] = asyncio.Semaphore(1)
+            return by_source[source]
+
         domain_data: dict[str, Any] = self.hass.data.setdefault(DOMAIN, {})
-        if "ble_semaphore" not in domain_data:
-            domain_data["ble_semaphore"] = asyncio.Semaphore(desired)
-        return domain_data["ble_semaphore"]
+        per_source: dict[str, asyncio.Semaphore] = domain_data.setdefault(
+            "ble_semaphores_by_source", {}
+        )
+        if source not in per_source:
+            per_source[source] = asyncio.Semaphore(desired)
+        return per_source[source]
 
     async def _async_update_data(self) -> BM6Telemetry | None:
-        """Execute GATT polling controlled by the shared BLE concurrency semaphore."""
+        """Execute GATT polling controlled by the per-proxy BLE concurrency semaphore."""
         await self._async_load_storage()
 
         self.scanner_online = self._check_scanner_online()
@@ -1157,7 +1238,14 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         try:
             async with self.get_ble_semaphore():
                 self._active_poll_phase = "polling"
-                # Snapshot pending history parameters AFTER acquiring the shared BLE semaphore so
+                # Refresh BLEDevice right after acquiring semaphore in case a better proxy appeared
+                fresh_dev = bluetooth.async_ble_device_from_address(
+                    self.hass, self.mac, connectable=True
+                )
+                if fresh_dev is not None:
+                    ble_device = fresh_dev
+
+                # Snapshot pending history parameters AFTER acquiring the BLE semaphore so
                 # any manual Sync Now queued while waiting is picked up immediately instead of dropped.
                 seq_started = self._pending_history_seq
                 records_to_fetch = (
@@ -1214,6 +1302,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     post_ack_wait,
                 )
 
+                def _resolve_ble_device() -> Any:
+                    return (
+                        bluetooth.async_ble_device_from_address(
+                            self.hass, self.mac, connectable=True
+                        )
+                        or ble_device
+                    )
+
+                poll_failed = False
                 try:
                     now = dt_util.utcnow()
                     telemetry = await async_poll_bm6(
@@ -1224,9 +1321,14 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         history_records=records_to_fetch,
                         device_label=self.log_label,
                         keep_raw_history=should_save_raw,
+                        ble_device_callback=_resolve_ble_device,
                     )
                 except Exception as err:  # noqa: BLE001
+                    poll_failed = True
                     self.consecutive_errors += 1
+                    self._last_connect_error_mono = time.monotonic()
+                    self._last_connect_error_msg = str(err)
+                    self.last_connect_error = str(err)
                     _LOGGER.warning(
                         "Polling failed for %s (%s) [attempt %d, rssi=%s dBm, source=%s]: %s",
                         self.vehicle_name,
@@ -1240,11 +1342,19 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         return self.last_valid_telemetry
                     raise UpdateFailed(f"Error reading {self.vehicle_name}: {err}") from err
                 finally:
-                    await asyncio.sleep(0.5)
+                    await asyncio.sleep(
+                        BLE_POST_ERROR_COOLDOWN_S
+                        if poll_failed
+                        else BLE_POST_POLL_COOLDOWN_S
+                    )
 
             self._first_poll_done = True
             self._pending_cranking_check = False
             self.consecutive_errors = 0
+            self.suspected_stuck_proxy_slot = False
+            self._last_connect_error_mono = None
+            self._last_connect_error_msg = None
+            self.last_connect_error = None
             self.last_poll_success = dt_util.utcnow()
             self.last_seen = self.last_poll_success
             self._last_seen_monotonic = time.monotonic()
@@ -1491,11 +1601,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
         Returns (imported_hours, skipped_existing_hours).
         Protects existing live Recorder hours by:
-          - skipping the ongoing current hour (`hour_start >= current_hour_start`)
-          - skipping the oldest truncated boundary hour if the dump starts past minute 4
-          - requiring at least HISTORY_MIN_SAMPLES_PER_HOUR (20/30) samples per bucket
-          - restricting to hours overlapping `window_start` when known (Away -> Home / downtime gap)
-          - skipping hours already present in Recorder LTS unless `overwrite_existing=True`
+        - skipping the ongoing current hour (`hour_start >= current_hour_start`)
+        - skipping the oldest truncated boundary hour if the dump starts past minute 4
+        - requiring at least HISTORY_MIN_SAMPLES_PER_HOUR (20/30) samples per bucket
+        - restricting to hours overlapping `window_start` when known (Away -> Home / downtime gap)
+        - skipping hours already present in Recorder LTS unless `overwrite_existing=True`
         """
         if not samples:
             return 0, 0
@@ -1764,7 +1874,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.fast_slope_v_per_h = fast_slope
         self.is_active_discharging = active_discharging
 
-        # 3. Slow standby drift window (hourly resting samples over 2-7 days, excluded during lockout)
+        # 3. Slow standby drift window (hourly resting samples over 1-7 days, excluded during lockout)
         if not self.post_charge_lockout:
             if (
                 not self._slow_resting_samples
@@ -1842,15 +1952,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             if eta_to_damage is not None and eta_to_damage <= ADVISORY_PROACTIVE_RED_ETA_H:
                 if rank < 2:
                     rank = 2
-                reasons.append("active_discharge_eta_under_12h")
+                    reasons.append("active_discharge_eta_under_12h")
             elif eta_to_charge is not None and eta_to_charge <= ADVISORY_PROACTIVE_YELLOW_ETA_H:
                 if rank < 1:
                     rank = 1
-                reasons.append("active_discharge_eta_under_24h")
+                    reasons.append("active_discharge_eta_under_24h")
         elif slow_slope is not None and eta_to_charge is not None and eta_to_charge <= ADVISORY_PROACTIVE_YELLOW_ETA_H:
             if rank < 1:
                 rank = 1
-            reasons.append("projected_charge_within_24h")
+                reasons.append("projected_charge_within_24h")
 
         # 7. Persistent time-in-state escalation (48 h Yellow -> Red, 24 h Red -> Purple)
         if rank >= 1:

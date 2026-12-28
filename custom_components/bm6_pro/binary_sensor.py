@@ -59,4 +59,7 @@ class BM6InBoxBinarySensor(CoordinatorEntity[BM6ProCoordinator], BinarySensorEnt
             "rssi": self.coordinator.rssi,
             "scanner_online": self.coordinator.scanner_online,
             "scanner_source": self.coordinator.last_scanner_source,
+            "consecutive_errors": self.coordinator.consecutive_errors,
+            "last_connect_error": self.coordinator.last_connect_error,
+            "suspected_stuck_proxy_slot": self.coordinator.suspected_stuck_proxy_slot,
         }
