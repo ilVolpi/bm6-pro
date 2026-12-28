@@ -407,6 +407,10 @@ class BM6ProPanel extends HTMLElement {
     this._liveWinByMac = {};
     this._livePanMsByMac = {};
     this._isDraggingLive = false;
+    this._histFullscreenMac = null;
+    this._histZoomByMac = {};
+    this._histPanMsByMac = {};
+    this._isDraggingHist = false;
     this._range = "24h";
     this._customOpen = false;
     this._customRelVal = 30;
@@ -1048,20 +1052,36 @@ class BM6ProPanel extends HTMLElement {
     const visualGaps = [];
 
     const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
-    const tMin = pts.length > 0
+    const fullTMin = pts.length > 0
       ? (hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t)
       : (hist.window_start_ms || 0);
-    const tMax = pts.length > 0
+    const fullTMax = pts.length > 0
       ? (hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t)
       : (hist.window_end_ms || 0);
+    const fullSpan = Math.max(1, fullTMax - fullTMin);
+    const zoom = Number(this._histZoomByMac[v.mac] || 1);
+    let panMs = Number(this._histPanMsByMac[v.mac] || 0);
+    const winMs = zoom > 1 ? fullSpan / zoom : fullSpan;
+    let tMin = fullTMin;
+    let tMax = fullTMax;
+    if (zoom > 1 && fullSpan > 1) {
+      const minPan = -(fullSpan - winMs);
+      panMs = clamp(panMs, minPan, 0);
+      this._histPanMsByMac[v.mac] = panMs;
+      tMax = fullTMax + panMs;
+      tMin = tMax - winMs;
+    } else {
+      panMs = 0;
+      this._histPanMsByMac[v.mac] = 0;
+    }
 
     // Leading gap when an explicit gap covers the start of the window before the first point
-    if (pts.length > 0 && (pts[0].t - tMin) >= minOverlapMs) {
+    if (pts.length > 0 && (pts[0].t - fullTMin) >= minOverlapMs) {
       const coversLeft = explicitGaps.some(
-        (g) => (Math.min(g.end_ms, pts[0].t) - Math.max(g.start_ms, tMin)) >= minOverlapMs
+        (g) => (Math.min(g.end_ms, pts[0].t) - Math.max(g.start_ms, fullTMin)) >= minOverlapMs
       );
       if (coversLeft) {
-        visualGaps.push({ start: tMin, end: pts[0].t, kind: "leading" });
+        visualGaps.push({ start: fullTMin, end: pts[0].t, kind: "leading" });
       }
     }
 
@@ -1088,31 +1108,31 @@ class BM6ProPanel extends HTMLElement {
     }
 
     // Trailing gap only when cutoff falls inside the requested window (avoids false gaps on past custom windows)
-    const hasTrailingCutoff = hist.cutoff_ms !== null && hist.cutoff_ms !== undefined && hist.cutoff_ms < tMax;
+    const hasTrailingCutoff = hist.cutoff_ms !== null && hist.cutoff_ms !== undefined && hist.cutoff_ms < fullTMax;
     if (
       lastPt
       && (!hist.is_live || !v.live?.is_live)
       && hasTrailingCutoff
-      && (tMax - lastPt.t) > Math.max(isRaw ? 60000 : periodMs, 5 * 60 * 1000)
+      && (fullTMax - lastPt.t) > Math.max(isRaw ? 60000 : periodMs, 5 * 60 * 1000)
     ) {
-      visualGaps.push({ start: lastPt.t, end: tMax, kind: "trailing" });
+      visualGaps.push({ start: lastPt.t, end: fullTMax, kind: "trailing" });
     }
 
-    return { pts, segments, visualGaps, periodMs, isRaw, tMin, tMax };
+    return { pts, segments, visualGaps, periodMs, isRaw, tMin, tMax, zoom, panMs, winMs };
   }
 
-  _buildHistorySvg(v, t) {
+  _buildHistorySvg(v, t, isFullscreen = false) {
     const hist = this._historyByMac[v.mac] || { points: [] };
-    const { pts, segments, visualGaps, tMin, tMax } = this._computeHistorySegmentsAndGaps(v, hist);
+    const { pts, segments, visualGaps, tMin, tMax, zoom } = this._computeHistorySegmentsAndGaps(v, hist);
     if (pts.length < 1) {
       return `<div class="empty-chart">${esc(t.noHistory)}</div>`;
     }
-    const W = 420;
-    const H = 132;
-    const padL = 40;
-    const padR = 10;
-    const padT = 12;
-    const padB = 22;
+    const W = isFullscreen ? 1200 : 420;
+    const H = isFullscreen ? 500 : 132;
+    const padL = isFullscreen ? 52 : 40;
+    const padR = isFullscreen ? 14 : 10;
+    const padT = isFullscreen ? 16 : 12;
+    const padB = isFullscreen ? 26 : 22;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
@@ -1197,16 +1217,20 @@ class BM6ProPanel extends HTMLElement {
       `;
     }).join("");
 
+    const clipId = `hist-clip-${v.mac.replace(/:/g, "")}-${isFullscreen ? "fs" : "c"}`;
     return `
-      <div class="chart-wrap" data-chart="history" data-mac="${esc(v.mac)}">
-        <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <div class="chart-wrap ${isFullscreen ? "fs-chart-wrap" : ""} ${zoom > 1 ? "live-drag-wrap" : ""}" data-chart="history" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
+        <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+          <defs><clipPath id="${clipId}"><rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}"/></clipPath></defs>
           <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
           <line x1="${padL}" y1="${yOf(yMid).toFixed(1)}" x2="${W - padR}" y2="${yOf(yMid).toFixed(1)}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
           <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
           ${refLine(th.charge, "#fbc02d", "4,3")}
           ${refLine(th.asap, "#ef5350", "4,3")}
-          ${gapsHtml}
-          ${segmentsHtml}
+          <g clip-path="url(#${clipId})">
+            ${gapsHtml}
+            ${segmentsHtml}
+          </g>
           <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>
           <circle class="hover-dot" cx="0" cy="0" r="3.5" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.5" style="display:none"/>
           <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="axis-lbl">${yMax.toFixed(1)}V</text>
@@ -1434,9 +1458,10 @@ class BM6ProPanel extends HTMLElement {
             <span class="legend">
               <span class="leg-item"><i style="background:#fbc02d"></i>${thLabel(v.thresholds.charge)}</span>
               <span class="leg-item"><i style="background:#ef5350"></i>${thLabel(v.thresholds.asap)}</span>
+              <button class="live-chip" data-hist-fs="${esc(v.mac)}" title="${esc(t.liveFullscreenBtn)}">⛶</button>
             </span>
           </div>
-          ${this._buildHistorySvg(v, t)}
+          ${this._buildHistorySvg(v, t, false)}
         </div>
 
         <div class="block">
@@ -1474,12 +1499,12 @@ class BM6ProPanel extends HTMLElement {
       if (!vehicle) continue;
 
       const isFs = wrap.getAttribute("data-fs") === "1";
-      const padL = kind === "live" ? (isFs ? 54 : 44) : 40;
-      const padR = kind === "live" ? 12 : 10;
-      const padT = kind === "live" ? 14 : 12;
-      const padB = kind === "live" ? 24 : 22;
-      const W = isFs ? 920 : 420;
-      const H = kind === "history" ? 132 : (isFs ? 320 : 122);
+      const padL = isFs ? (kind === "live" ? 54 : 52) : (kind === "live" ? 44 : 40);
+      const padR = isFs ? 14 : (kind === "live" ? 12 : 10);
+      const padT = isFs ? 16 : (kind === "live" ? 14 : 12);
+      const padB = isFs ? 26 : (kind === "live" ? 24 : 22);
+      const W = isFs ? 1200 : 420;
+      const H = isFs ? 500 : (kind === "history" ? 132 : 122);
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
 
@@ -1608,9 +1633,10 @@ class BM6ProPanel extends HTMLElement {
       svg.addEventListener("mousemove", onMove);
       svg.addEventListener("mouseleave", onLeave);
 
-      if (kind === "live") {
+      if (kind === "live" || (kind === "history" && Number(this._histZoomByMac[mac] || 1) > 1)) {
         let dragStartX = null;
         let startPanMs = 0;
+        const panMap = kind === "live" ? this._livePanMsByMac : this._histPanMsByMac;
         const onDragMove = (ev) => {
           if (dragStartX === null) return;
           const curX = ev.touches ? ev.touches[0].clientX : ev.clientX;
@@ -1618,16 +1644,22 @@ class BM6ProPanel extends HTMLElement {
           if (rect.width <= 0) return;
           const dxPx = curX - dragStartX;
           if (Math.abs(dxPx) < 4) return;
-          const { winMs } = this._computeLiveChartData(vehicle);
-          const deltaMs = -(dxPx / (rect.width * (plotW / W))) * winMs;
-          this._livePanMsByMac[mac] = startPanMs + deltaMs;
-          const { pts, yMin, yMax, tMin, tMax } = this._computeLiveChartData(vehicle);
-          const polyEl = svg.querySelector("polyline");
-          if (polyEl && pts.length >= 2) {
-            const tSpan = Math.max(1, tMax - tMin);
-            const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
-            const yOf = (val) => padT + (1 - (val - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
-            polyEl.setAttribute("points", pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(" "));
+          const dataInfo = kind === "live"
+            ? this._computeLiveChartData(vehicle)
+            : this._computeHistorySegmentsAndGaps(vehicle, this._historyByMac[mac] || { points: [] });
+          const deltaMs = -(dxPx / (rect.width * (plotW / W))) * dataInfo.winMs;
+          panMap[mac] = startPanMs + deltaMs;
+          if (kind === "live") {
+            const { pts, yMin, yMax, tMin, tMax } = this._computeLiveChartData(vehicle);
+            const polyEl = svg.querySelector("polyline");
+            if (polyEl && pts.length >= 2) {
+              const tSpan = Math.max(1, tMax - tMin);
+              const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
+              const yOf = (val) => padT + (1 - (val - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
+              polyEl.setAttribute("points", pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(" "));
+            }
+          } else {
+            this._render();
           }
         };
         const onUp = () => {
@@ -1638,13 +1670,15 @@ class BM6ProPanel extends HTMLElement {
           if (dragStartX !== null) {
             dragStartX = null;
             this._isDraggingLive = false;
+            this._isDraggingHist = false;
             this._render();
           }
         };
         const onDown = (ev) => {
           dragStartX = ev.touches ? ev.touches[0].clientX : ev.clientX;
-          startPanMs = Number(this._livePanMsByMac[mac] || 0);
-          this._isDraggingLive = true;
+          startPanMs = Number(panMap[mac] || 0);
+          if (kind === "live") this._isDraggingLive = true;
+          else this._isDraggingHist = true;
           window.addEventListener("mousemove", onDragMove);
           window.addEventListener("touchmove", onDragMove, { passive: true });
           window.addEventListener("mouseup", onUp);
@@ -1760,12 +1794,12 @@ class BM6ProPanel extends HTMLElement {
   _buildLiveSvgHtml(v, t, isFullscreen = false) {
     const ls = v.live_session || {};
     const { pts, winKey, scaleKey, panMs, yMin, yMax, tMin, tMax } = this._computeLiveChartData(v);
-    const W = isFullscreen ? 920 : 420;
-    const H = isFullscreen ? 320 : 122;
+    const W = isFullscreen ? 1200 : 420;
+    const H = isFullscreen ? 500 : 122;
     const padL = isFullscreen ? 54 : 44;
-    const padR = 12;
-    const padT = 14;
-    const padB = 24;
+    const padR = isFullscreen ? 14 : 12;
+    const padT = isFullscreen ? 16 : 14;
+    const padB = isFullscreen ? 26 : 24;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const yMid = (yMin + yMax) / 2;
@@ -1781,7 +1815,7 @@ class BM6ProPanel extends HTMLElement {
         return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
       };
       chartHtml = `
-        <div class="chart-wrap live-drag-wrap" data-chart="live" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
+        <div class="chart-wrap live-drag-wrap ${isFullscreen ? "fs-chart-wrap" : ""}" data-chart="live" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
           <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
             <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
             <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="3,3" opacity="0.5"/>
@@ -1906,6 +1940,38 @@ class BM6ProPanel extends HTMLElement {
             <button class="fh-btn-sec" id="live-modal-cancel">${esc(t.fhDiscard)}</button>
             <button class="fh-btn-primary" id="live-modal-start">${esc(t.liveStart)}</button>
           </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _buildHistFullscreenModalHtml(t) {
+    if (!this._histFullscreenMac) return "";
+    const v = this._vehicles.find((x) => x.mac === this._histFullscreenMac);
+    if (!v) return "";
+    const zoom = Number(this._histZoomByMac[v.mac] || 1);
+    const panMs = Number(this._histPanMsByMac[v.mac] || 0);
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal live-fs-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(v.vehicle_name)} — ${esc(t.trendTitle)} (${esc(this._activeRangeLabel(t))})</div>
+              <div class="fh-sub">${zoom > 1 ? esc(t.liveDragHint) : `${thLabel(v.thresholds.charge)} / ${thLabel(v.thresholds.asap)}`}</div>
+            </div>
+            <button class="fh-btn-sec" id="hist-fs-close">✕</button>
+          </div>
+          <div class="live-controls">
+            <div class="live-ctrl-grp">
+              ${[1, 2, 4].map((z) => `<button class="live-chip ${zoom === z ? "active" : ""}" data-hist-zoom="${z}" data-mac="${esc(v.mac)}">${z === 1 ? esc(t.rangeAll) : `${z}x`}</button>`).join("")}
+              ${panMs < 0 ? `<button class="live-chip active" data-hist-follow="${esc(v.mac)}">${esc(t.liveFollowBtn)}</button>` : ""}
+            </div>
+            <span class="legend">
+              <span class="leg-item"><i style="background:#fbc02d"></i>${thLabel(v.thresholds.charge)}</span>
+              <span class="leg-item"><i style="background:#ef5350"></i>${thLabel(v.thresholds.asap)}</span>
+            </span>
+          </div>
+          ${this._buildHistorySvg(v, t, true)}
         </div>
       </div>
     `;
@@ -2310,10 +2376,24 @@ class BM6ProPanel extends HTMLElement {
           gap: 6px;
         }
         .live-fs-modal {
-          width: min(1040px, 96vw);
+          width: 96vw;
+          max-width: 1800px;
+          height: 92vh;
+          max-height: 92vh;
+          display: flex;
+          flex-direction: column;
         }
-        .live-fs-svg {
-          height: 340px;
+        .chart-wrap.fs-chart-wrap {
+          flex: 1 1 auto;
+          min-height: 260px;
+          display: flex;
+          flex-direction: column;
+        }
+        .trend-svg.live-fs-svg {
+          flex: 1 1 auto;
+          width: 100%;
+          height: 100%;
+          min-height: 260px;
         }
         .live-drag-wrap svg {
           cursor: grab;
@@ -2705,6 +2785,7 @@ class BM6ProPanel extends HTMLElement {
       ${this._buildFullHistoryModalHtml(t)}
       ${this._buildLiveModalHtml(t)}
       ${this._buildLiveFullscreenModalHtml(t)}
+      ${this._buildHistFullscreenModalHtml(t)}
     `;
 
     const menuBtn = this.shadowRoot.querySelector("ha-menu-button");
@@ -2791,6 +2872,31 @@ class BM6ProPanel extends HTMLElement {
     }
     this.shadowRoot.getElementById("live-fs-close")?.addEventListener("click", () => {
       this._liveFullscreenMac = null;
+      this._render();
+    });
+    for (const btn of this.shadowRoot.querySelectorAll("[data-hist-fs]")) {
+      btn.addEventListener("click", () => {
+        this._histFullscreenMac = btn.getAttribute("data-hist-fs");
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-hist-zoom]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-mac");
+        this._histZoomByMac[mac] = Number(btn.getAttribute("data-hist-zoom")) || 1;
+        if (this._histZoomByMac[mac] === 1) this._histPanMsByMac[mac] = 0;
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-hist-follow]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-hist-follow");
+        this._histPanMsByMac[mac] = 0;
+        this._render();
+      });
+    }
+    this.shadowRoot.getElementById("hist-fs-close")?.addEventListener("click", () => {
+      this._histFullscreenMac = null;
       this._render();
     });
     for (const sel of this.shadowRoot.querySelectorAll(".crank-select")) {
