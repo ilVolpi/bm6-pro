@@ -775,6 +775,20 @@ class BM6ProPanel extends HTMLElement {
     }
   }
 
+  async _extendLiveSession(mac, addMinutes) {
+    if (!this._hass || !mac) return;
+    try {
+      await this._hass.callWS({
+        type: "bm6_pro/live_extend",
+        mac,
+        add_minutes: Number(addMinutes) || 5,
+      });
+      await this._loadDashboardOnly(true);
+    } catch (err) {
+      console.error("BM6 Pro Live NOW extend failed:", err);
+    }
+  }
+
   async _stopLiveSession(mac) {
     if (!this._hass || !mac) return;
     try {
@@ -1693,6 +1707,8 @@ class BM6ProPanel extends HTMLElement {
   _buildRangeBarHtml(t) {
     const items = [
       { key: "1h", label: "1h" },
+      { key: "2h", label: "2h" },
+      { key: "6h", label: "6h" },
       { key: "12h", label: "12h" },
       { key: "24h", label: "24h" },
       { key: "7d", label: "7d" },
@@ -1869,6 +1885,8 @@ class BM6ProPanel extends HTMLElement {
           </div>
           <div class="live-strip-btns">
             <button class="btn-sync btn-fh" data-live-fs="${esc(v.mac)}" title="${esc(t.liveFullscreenBtn)}">⛶</button>
+            ${ls.active ? `<button class="btn-sync btn-fh" data-live-ext="5" data-mac="${esc(v.mac)}">+5m</button>` : ""}
+            ${ls.active ? `<button class="btn-sync btn-fh" data-live-ext="15" data-mac="${esc(v.mac)}">+15m</button>` : ""}
             ${ls.csv_filename ? `<button class="btn-sync btn-fh" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
             ${ls.active ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
           </div>
@@ -1904,6 +1922,8 @@ class BM6ProPanel extends HTMLElement {
           ${controlsHtml}
           ${chartHtml}
           <div class="fh-actions">
+            ${ls.active ? `<button class="fh-btn-sec" data-live-ext="5" data-mac="${esc(v.mac)}">+5m</button>` : ""}
+            ${ls.active ? `<button class="fh-btn-sec" data-live-ext="15" data-mac="${esc(v.mac)}">+15m</button>` : ""}
             ${ls.csv_filename ? `<button class="fh-btn-sec" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
             ${ls.active ? `<button class="fh-btn-warn" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
           </div>
@@ -2828,6 +2848,9 @@ class BM6ProPanel extends HTMLElement {
     }
     for (const btn of this.shadowRoot.querySelectorAll("[data-live-stop]")) {
       btn.addEventListener("click", () => this._stopLiveSession(btn.getAttribute("data-live-stop")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-ext]")) {
+      btn.addEventListener("click", () => this._extendLiveSession(btn.getAttribute("data-mac"), btn.getAttribute("data-live-ext")));
     }
     for (const btn of this.shadowRoot.querySelectorAll("[data-live-csv]")) {
       btn.addEventListener("click", () => this._downloadLiveCsv(btn.getAttribute("data-live-csv")));

@@ -1020,6 +1020,7 @@ async def async_run_live_session(
     timeout: float = 8.0,
     device_label: str | None = None,
     ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+    end_mono_getter: Callable[[], float] | None = None,
 ) -> None:
     """Maintain a dedicated GATT connection and stream live d15507 telemetry until stopped or expired."""
     label = device_label or ble_device.address
@@ -1121,8 +1122,10 @@ async def async_run_live_session(
         except (asyncio.TimeoutError, TimeoutError):
             pass
 
-        end_mono = time.monotonic() + max(1.0, duration_s)
-        while not stop_event.is_set() and time.monotonic() < end_mono:
+        default_end_mono = time.monotonic() + max(1.0, duration_s)
+        while not stop_event.is_set() and time.monotonic() < (
+            end_mono_getter() if end_mono_getter is not None else default_end_mono
+        ):
             live_packet = None
             live_event.clear()
             await _send_cmd(CMD_LIVE)
@@ -1150,7 +1153,8 @@ async def async_run_live_session(
             if asyncio.iscoroutine(res):
                 await res
 
-            remaining = end_mono - time.monotonic()
+            cur_end = end_mono_getter() if end_mono_getter is not None else default_end_mono
+            remaining = cur_end - time.monotonic()
             if remaining <= 0:
                 break
             try:

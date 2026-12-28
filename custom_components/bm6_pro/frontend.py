@@ -37,6 +37,8 @@ MAX_PANEL_CRANKING_ARCHIVE = 30
 
 PRESET_DELTAS: dict[str, timedelta] = {
     "1h": timedelta(hours=1),
+    "2h": timedelta(hours=2),
+    "6h": timedelta(hours=6),
     "12h": timedelta(hours=12),
     "24h": timedelta(hours=24),
     "7d": timedelta(days=7),
@@ -526,7 +528,7 @@ async def ws_bm6_dashboard(
         vol.Required("type"): "bm6_pro/history",
         vol.Required("mac"): str,
         vol.Optional("range", default="24h"): vol.In(
-            ["1h", "12h", "24h", "7d", "30d", "all", "custom"]
+            ["1h", "2h", "6h", "12h", "24h", "7d", "30d", "all", "custom"]
         ),
         vol.Optional("start"): str,
         vol.Optional("end"): str,
@@ -897,6 +899,31 @@ async def ws_bm6_live_start(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): "bm6_pro/live_extend",
+        vol.Required("mac"): str,
+        vol.Required("add_minutes"): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=720)
+        ),
+    }
+)
+@websocket_api.async_response
+async def ws_bm6_live_extend(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Extend an active Live NOW GATT session without dropping the connection."""
+    mac = str(msg["mac"]).strip().upper()
+    coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
+    if coord is None:
+        connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
+        return
+    result = await coord.async_extend_live_session(int(msg["add_minutes"]))
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): "bm6_pro/live_stop",
         vol.Required("mac"): str,
     }
@@ -949,6 +976,7 @@ async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
         websocket_api.async_register_command(hass, ws_bm6_history_preview)
         websocket_api.async_register_command(hass, ws_bm6_history_apply)
         websocket_api.async_register_command(hass, ws_bm6_live_start)
+        websocket_api.async_register_command(hass, ws_bm6_live_extend)
         websocket_api.async_register_command(hass, ws_bm6_live_stop)
         websocket_api.async_register_command(hass, ws_bm6_live_csv)
         domain_data["_ws_registered"] = True

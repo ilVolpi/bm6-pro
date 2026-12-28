@@ -308,6 +308,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._live_session_stop_event: asyncio.Event | None = None
         self._live_session_started_at: datetime | None = None
         self._live_session_ends_at: datetime | None = None
+        self._live_session_end_mono: float = 0.0
         self._live_session_samples: int = 0
         self._live_session_csv_path: Path | None = None
         self._live_session_error: str | None = None
@@ -2515,6 +2516,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._live_session_stop_event = stop_event
         self._live_session_started_at = now
         self._live_session_ends_at = now + timedelta(minutes=dur_min)
+        self._live_session_end_mono = time.monotonic() + dur_min * 60.0
         self._live_session_samples = 0
         self._live_session_csv_path = csv_path
         self._live_session_error = None
@@ -2524,7 +2526,6 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         csv_header = "timestamp_utc,voltage,voltage_25c,soc,temperature,charging_flag,device_flag"
         prof = self._get_profile()
         temp_comp = bool(prof.get("temp_comp", True))
-        end_mono = time.monotonic() + dur_min * 60.0
 
         async def _live_runner() -> None:
             csv_buffer: list[str] = []
@@ -2585,8 +2586,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     dur_min,
                     csv_path.name,
                 )
-                while not stop_event.is_set() and time.monotonic() < end_mono:
-                    remaining_s = max(1.0, end_mono - time.monotonic())
+                while not stop_event.is_set() and time.monotonic() < self._live_session_end_mono:
+                    remaining_s = max(1.0, self._live_session_end_mono - time.monotonic())
                     dev = _resolve_live_dev()
                     try:
                         await async_run_live_session(
@@ -2597,6 +2598,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                             sample_interval_s=LIVE_SESSION_SAMPLE_INTERVAL_S,
                             device_label=self.log_label,
                             ble_device_callback=_resolve_live_dev,
+                            end_mono_getter=lambda: self._live_session_end_mono,
                         )
                     except Exception as err:  # noqa: BLE001
                         self._live_session_error = str(err)
@@ -2618,6 +2620,25 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 )
 
         self._live_session_task = self.hass.async_create_task(_live_runner())
+        return {"ok": True, **self.get_live_session_status()}
+
+    async def async_extend_live_session(self, add_minutes: int) -> dict[str, Any]:
+        """Extend an active Live NOW session without dropping the BLE connection."""
+        if not self.is_live_session_active or self._live_session_ends_at is None:
+            return {"ok": False, "error": "not_active"}
+        add_m = max(1, min(720, int(add_minutes)))
+        now = dt_util.utcnow()
+        max_ends = now + timedelta(hours=24)
+        new_ends = min(max_ends, self._live_session_ends_at + timedelta(minutes=add_m))
+        added_s = max(0.0, (new_ends - self._live_session_ends_at).total_seconds())
+        self._live_session_ends_at = new_ends
+        self._live_session_end_mono += added_s
+        _LOGGER.info(
+            "%s: extended Live NOW session by %d min (until %s)",
+            self.log_label,
+            add_m,
+            new_ends.isoformat(),
+        )
         return {"ok": True, **self.get_live_session_status()}
 
     async def async_stop_live_session(self) -> dict[str, Any]:
