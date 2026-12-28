@@ -2,6 +2,14 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.8.3] - 2026-12-28
+### Added
+- **Two-Phase Full Flash History Report & Merge/Overwrite Workflow (`coordinator.py`, `frontend.py`, `bm6-pro-panel.js`):**
+  - Added `bm6_pro/history_preview` and `bm6_pro/history_apply` WebSocket commands plus a **Full History** (`Storico`) button and interactive modal on each vehicle card.
+  - Downloads full `d15505` flash history (up to `65,535` records), verifies `fffefe` integrity, compares completed hourly buckets against Home Assistant Recorder LTS (`Missing`, `Matching`, `Differing` hours with top delta breakdown), and lets the user **Merge Missing**, **Overwrite Differing**, or **Discard** from RAM cache without re-polling over BLE.
+- **Diagnostic `Sync Full History` Button (`button.py`, `strings.json`, `translations/`):**
+  - Added a localized `Sync Full History` (`Sincronizza Storico Completo`) diagnostic button entity on each BM6 device for non-destructive (`overwrite_existing=False`) full-flash backfill.
+
 ## [0.8.2] - 2026-12-28
 ### Improved
 - **BLE Proxy Connection Hardening (`bm6_protocol.py`, `coordinator.py`, `const.py`):**

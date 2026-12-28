@@ -65,6 +65,9 @@
     "button": {
       "sync_now": {
         "name": "Sync Now"
+      },
+      "sync_full_history": {
+        "name": "Sync Full History"
       }
     },
     "sensor": {

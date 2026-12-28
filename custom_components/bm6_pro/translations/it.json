@@ -65,6 +65,9 @@
     "button": {
       "sync_now": {
         "name": "Sincronizza Ora"
+      },
+      "sync_full_history": {
+        "name": "Sincronizza Storico Completo"
       }
     },
     "sensor": {

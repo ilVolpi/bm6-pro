@@ -271,6 +271,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.next_poll_at: datetime | None = None
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
         self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
+        self._pending_history_preview: dict[str, Any] | None = None
         self._poll_done_event = asyncio.Event()
         self._poll_done_event.set()
         self._last_persisted_monotonic: float | None = None
@@ -1594,6 +1595,308 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     target_set.add(hr)
         return existing_by_id
 
+    def _bucket_completed_hourly_samples(
+        self,
+        samples: list[HistorySample],
+        window_start: datetime | None = None,
+    ) -> dict[datetime, list[HistorySample]]:
+        """Group offline samples into complete past UTC hours meeting minimum sample density."""
+        if not samples:
+            return {}
+        current_hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
+        oldest_ts = samples[0].timestamp
+        oldest_hour_start = oldest_ts.replace(minute=0, second=0, microsecond=0)
+        skip_oldest_partial = oldest_ts.minute > 4
+        min_hour_start = (
+            window_start.replace(minute=0, second=0, microsecond=0)
+            if window_start is not None
+            else None
+        )
+
+        hourly: dict[datetime, list[HistorySample]] = defaultdict(list)
+        for s in samples:
+            hour_start = s.timestamp.replace(minute=0, second=0, microsecond=0)
+            if hour_start >= current_hour_start:
+                continue
+            if skip_oldest_partial and hour_start == oldest_hour_start:
+                continue
+            if min_hour_start is not None and hour_start < min_hour_start:
+                continue
+            hourly[hour_start].append(s)
+
+        return {
+            h: b for h, b in hourly.items() if len(b) >= HISTORY_MIN_SAMPLES_PER_HOUR
+        }
+
+    async def async_preview_full_history(self) -> dict[str, Any]:
+        """Download full BM6 flash history and diff hourly buckets against HA Recorder LTS."""
+        async with self._manual_sync_lock:
+            await self._async_load_storage()
+            self.scanner_online = self._check_scanner_online()
+            if not self.scanner_online:
+                return {"ok": False, "error": "proxy_offline"}
+            if not self.is_in_box:
+                return {"ok": False, "error": "away"}
+
+            ble_device = bluetooth.async_ble_device_from_address(
+                self.hass, self.mac, connectable=True
+            )
+            if ble_device is None:
+                return {"ok": False, "error": "not_reachable"}
+
+            if not self._poll_done_event.is_set():
+                await self._poll_done_event.wait()
+
+            self._poll_done_event.clear()
+            self._active_poll_phase = "queued"
+            telemetry: BM6Telemetry | None = None
+            try:
+                async with self.get_ble_semaphore():
+                    self._active_poll_phase = "polling"
+                    fresh_dev = bluetooth.async_ble_device_from_address(
+                        self.hass, self.mac, connectable=True
+                    )
+                    if fresh_dev is not None:
+                        ble_device = fresh_dev
+
+                    def _resolve_ble_device() -> Any:
+                        return (
+                            bluetooth.async_ble_device_from_address(
+                                self.hass, self.mac, connectable=True
+                            )
+                            or ble_device
+                        )
+
+                    poll_failed = False
+                    try:
+                        now = dt_util.utcnow()
+                        telemetry = await async_poll_bm6(
+                            ble_device,
+                            reference_time=now,
+                            fetch_cranking=True,
+                            cranking_post_ack_timeout=1.2,
+                            history_records=HISTORY_PROTOCOL_MAX_RECORDS,
+                            device_label=self.log_label,
+                            keep_raw_history=True,
+                            ble_device_callback=_resolve_ble_device,
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        poll_failed = True
+                        self.consecutive_errors += 1
+                        self._last_connect_error_mono = time.monotonic()
+                        self._last_connect_error_msg = str(err)
+                        self.last_connect_error = str(err)
+                        _LOGGER.warning(
+                            "%s: full history preview failed: %s",
+                            self.log_label,
+                            err,
+                        )
+                        return {"ok": False, "error": str(err)}
+                    finally:
+                        await asyncio.sleep(
+                            BLE_POST_ERROR_COOLDOWN_S
+                            if poll_failed
+                            else BLE_POST_POLL_COOLDOWN_S
+                        )
+            finally:
+                self._active_poll_phase = None
+                if self.update_interval and self.is_in_box and self.scanner_online:
+                    self.next_poll_at = dt_util.utcnow() + self.update_interval
+                else:
+                    self.next_poll_at = None
+                self._poll_done_event.set()
+
+            assert telemetry is not None
+            self._first_poll_done = True
+            self.consecutive_errors = 0
+            self.suspected_stuck_proxy_slot = False
+            self._last_connect_error_mono = None
+            self._last_connect_error_msg = None
+            self.last_connect_error = None
+            captured_at = dt_util.utcnow()
+            self.last_poll_success = captured_at
+            self.last_seen = captured_at
+            self._last_seen_monotonic = time.monotonic()
+            self.last_valid_telemetry = telemetry
+            self._update_voltage_analytics(captured_at)
+            if telemetry.cranking is not None:
+                self.last_cranking = telemetry.cranking
+                await self._async_save_cranking(telemetry.cranking)
+            if telemetry.history_stats is not None:
+                self.last_history_stats = telemetry.history_stats
+            self.async_set_updated_data(telemetry)
+
+            stats = telemetry.history_stats
+            if stats is None or not stats.integrity_ok:
+                self._pending_history_preview = None
+                return {
+                    "ok": False,
+                    "error": "integrity_failed",
+                    "history_stats": stats.to_dict() if stats else None,
+                }
+
+            hourly = self._bucket_completed_hourly_samples(telemetry.history)
+            completed_hours = sorted(hourly.keys())
+            if not completed_hours:
+                self._pending_history_preview = None
+                return {
+                    "ok": True,
+                    "history_stats": stats.to_dict(),
+                    "completed_hours": 0,
+                    "missing_hours": 0,
+                    "matching_hours": 0,
+                    "differing_hours": 0,
+                    "max_abs_delta_v": 0.0,
+                    "diffs": [],
+                    "oldest_timestamp": stats.oldest_timestamp,
+                    "newest_timestamp": stats.newest_timestamp,
+                }
+
+            ent_reg = er.async_get(self.hass)
+            voltage_eid = ent_reg.async_get_entity_id("sensor", DOMAIN, f"{self.mac}_voltage")
+            ha_means: dict[datetime, float] = {}
+            if voltage_eid:
+                try:
+                    recorder = get_recorder_instance(self.hass)
+                    raw = await recorder.async_add_executor_job(
+                        statistics_during_period,
+                        self.hass,
+                        completed_hours[0],
+                        completed_hours[-1] + timedelta(hours=1),
+                        {voltage_eid},
+                        "hour",
+                        None,
+                        {"mean"},
+                    )
+                    for row in (raw or {}).get(voltage_eid, []):
+                        raw_start = row.get("start")
+                        mean_v = row.get("mean")
+                        if mean_v is None:
+                            continue
+                        if isinstance(raw_start, (int, float)):
+                            ts_s = raw_start / 1000.0 if raw_start > 1e12 else float(raw_start)
+                            hr = datetime.fromtimestamp(ts_s, tz=dt_util.UTC).replace(
+                                minute=0, second=0, microsecond=0
+                            )
+                        elif isinstance(raw_start, datetime):
+                            hr = dt_util.as_utc(raw_start).replace(
+                                minute=0, second=0, microsecond=0
+                            )
+                        else:
+                            continue
+                        ha_means[hr] = round(float(mean_v), 3)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.debug("%s: history preview recorder query error: %s", self.log_label, err)
+
+            missing_hours = 0
+            matching_hours = 0
+            diff_rows: list[dict[str, Any]] = []
+            max_abs_delta = 0.0
+            for hr in completed_hours:
+                volts = [s.voltage for s in hourly[hr]]
+                bm6_mean = round(sum(volts) / len(volts), 3)
+                ha_mean = ha_means.get(hr)
+                if ha_mean is None:
+                    missing_hours += 1
+                    continue
+                delta = round(bm6_mean - ha_mean, 3)
+                abs_d = abs(delta)
+                if abs_d < 0.02:
+                    matching_hours += 1
+                else:
+                    if abs_d > max_abs_delta:
+                        max_abs_delta = abs_d
+                    diff_rows.append(
+                        {
+                            "hour": hr.isoformat(),
+                            "bm6_mean": bm6_mean,
+                            "ha_mean": ha_mean,
+                            "delta": delta,
+                        }
+                    )
+
+            diff_rows.sort(key=lambda r: abs(r["delta"]), reverse=True)
+            self._pending_history_preview = {
+                "captured_at": captured_at,
+                "telemetry": telemetry,
+                "samples": list(telemetry.history),
+                "oldest_ts": dt_util.as_utc(telemetry.history[0].timestamp),
+                "newest_ts": dt_util.as_utc(telemetry.history[-1].timestamp),
+            }
+            return {
+                "ok": True,
+                "history_stats": stats.to_dict(),
+                "completed_hours": len(completed_hours),
+                "missing_hours": missing_hours,
+                "matching_hours": matching_hours,
+                "differing_hours": len(diff_rows),
+                "max_abs_delta_v": round(max_abs_delta, 3),
+                "diffs": diff_rows[:15],
+                "oldest_timestamp": stats.oldest_timestamp,
+                "newest_timestamp": stats.newest_timestamp,
+            }
+
+    async def async_apply_history_preview(
+        self,
+        mode: str,
+        save_raw_dump: bool = False,
+    ) -> dict[str, Any]:
+        """Apply or discard the cached full-history preview without re-polling BLE."""
+        preview = self._pending_history_preview
+        self._pending_history_preview = None
+
+        if mode == "discard" or preview is None:
+            if preview is not None and preview.get("telemetry") is not None:
+                preview["telemetry"].raw_history_hex = None
+            return {
+                "ok": True,
+                "mode": "discard",
+                "imported_hours": 0,
+                "skipped_existing_hours": 0,
+            }
+
+        if mode not in ("merge", "overwrite"):
+            return {"ok": False, "error": f"invalid_mode: {mode}"}
+
+        overwrite = mode == "overwrite"
+        samples: list[HistorySample] = preview["samples"]
+        telemetry: BM6Telemetry = preview["telemetry"]
+        captured_at: datetime = preview["captured_at"]
+
+        if save_raw_dump and telemetry.raw_history_hex:
+            await self._async_save_raw_history_dump(telemetry, captured_at)
+        telemetry.raw_history_hex = None
+
+        imported, skipped = await self._async_import_history_to_recorder(
+            samples,
+            window_start=None,
+            overwrite_existing=overwrite,
+        )
+        self.last_history_sync = captured_at
+        self.last_history_count = len(samples)
+        self.last_imported_hours = imported
+        self.last_skipped_existing_hours = skipped
+        if imported > 0:
+            self._resolve_unfilled_gaps_with_range(
+                preview["oldest_ts"], preview["newest_ts"]
+            )
+        await self.async_persist_state()
+        self.async_set_updated_data(self.last_valid_telemetry)
+
+        _LOGGER.info(
+            "%s: applied full history preview (mode=%s, imported=%dh, skipped=%dh)",
+            self.log_label,
+            mode,
+            imported,
+            skipped,
+        )
+        return {
+            "ok": True,
+            "mode": mode,
+            "imported_hours": imported,
+            "skipped_existing_hours": skipped,
+        }
+
     async def _async_import_history_to_recorder(
         self,
         samples: list[HistorySample],
@@ -1621,30 +1924,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if not voltage_eid:
             return 0, 0
 
-        current_hour_start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
-        oldest_ts = samples[0].timestamp
-        oldest_hour_start = oldest_ts.replace(minute=0, second=0, microsecond=0)
-        skip_oldest_partial = oldest_ts.minute > 4
-        min_hour_start = (
-            window_start.replace(minute=0, second=0, microsecond=0)
-            if window_start is not None
-            else None
-        )
-
-        hourly: dict[datetime, list[HistorySample]] = defaultdict(list)
-        for s in samples:
-            hour_start = s.timestamp.replace(minute=0, second=0, microsecond=0)
-            if hour_start >= current_hour_start:
-                continue
-            if skip_oldest_partial and hour_start == oldest_hour_start:
-                continue
-            if min_hour_start is not None and hour_start < min_hour_start:
-                continue
-            hourly[hour_start].append(s)
-
-        completed_hours = sorted(
-            h for h, b in hourly.items() if len(b) >= HISTORY_MIN_SAMPLES_PER_HOUR
-        )
+        hourly = self._bucket_completed_hourly_samples(samples, window_start=window_start)
+        completed_hours = sorted(hourly.keys())
         if not completed_hours:
             return 0, 0
 

@@ -12,6 +12,28 @@ const I18N = {
     syncAll: "Sync All",
     sync: "Sync",
     syncing: "Syncing...",
+    fullHistoryBtn: "Full History",
+    fhTitle: "Full Flash History Report",
+    fhDownloading: "Downloading full BM6 flash history (~35–40 s)...",
+    fhApplying: "Applying changes to Home Assistant Recorder...",
+    fhSamples: "Valid samples",
+    fhCoverage: "Coverage",
+    fhMissing: "Missing in HA",
+    fhMatching: "Matching",
+    fhDiffering: "Differing",
+    fhDiffListTitle: "Top differing hours (BM6 vs HA Recorder)",
+    fhDiffColHour: "Hour (UTC)",
+    fhDiffColBm6: "BM6",
+    fhDiffColHa: "HA",
+    fhDiffColDelta: "Delta",
+    fhSaveRaw: "Also archive raw .json.gz dump",
+    fhMerge: "Merge Missing",
+    fhOverwrite: "Overwrite Differing",
+    fhDiscard: "Discard",
+    fhClose: "Close",
+    fhNoteRecorder: "Updates Home Assistant Long-Term Statistics (hourly buckets). Raw 1h states are not modified.",
+    fhErrIntegrity: "Flash integrity check failed — transfer incomplete or corrupted.",
+    fhErrOffline: "Vehicle is unreachable (Away or BLE Proxy offline).",
     refresh: "Refresh",
     noVehicles: "No BM6 Pro vehicles configured yet.",
     addHint: "Add a BM6 sensor in Settings → Devices & Services → BM6 Pro Battery Monitor.",
@@ -110,6 +132,28 @@ const I18N = {
     syncAll: "Sync Tutti",
     sync: "Sincronizza",
     syncing: "Sync...",
+    fullHistoryBtn: "Storico",
+    fhTitle: "Report Storico Completo Flash",
+    fhDownloading: "Scaricamento storico completo dal BM6 (~35–40 s)...",
+    fhApplying: "Applicazione su Home Assistant Recorder...",
+    fhSamples: "Campioni validi",
+    fhCoverage: "Copertura",
+    fhMissing: "Mancanti in HA",
+    fhMatching: "Coincidenti",
+    fhDiffering: "Divergenti",
+    fhDiffListTitle: "Principali ore divergenti (BM6 vs HA Recorder)",
+    fhDiffColHour: "Ora (UTC)",
+    fhDiffColBm6: "BM6",
+    fhDiffColHa: "HA",
+    fhDiffColDelta: "Delta",
+    fhSaveRaw: "Archivia anche dump raw .json.gz",
+    fhMerge: "Unisci Mancanti",
+    fhOverwrite: "Sovrascrivi Divergenti",
+    fhDiscard: "Scarta",
+    fhClose: "Chiudi",
+    fhNoteRecorder: "Aggiorna le Long-Term Statistics orarie di Home Assistant. Gli stati grezzi <= 6h non vengono modificati.",
+    fhErrIntegrity: "Verifica integrità fallita — trasferimento incompleto o corrotto.",
+    fhErrOffline: "Veicolo non raggiungibile (Fuori portata o Proxy BLE offline).",
     refresh: "Aggiorna",
     noVehicles: "Nessun veicolo BM6 Pro configurato.",
     addHint: "Aggiungi un sensore BM6 in Impostazioni → Dispositivi e servizi → BM6 Pro Battery Monitor.",
@@ -328,12 +372,13 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.8.1";
+    this._version = "0.8.3";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};
     this._syncingMacs = new Set();
     this._syncingAll = false;
+    this._fhModal = null;
     this._range = "24h";
     this._customOpen = false;
     this._customRelVal = 30;
@@ -600,6 +645,75 @@ class BM6ProPanel extends HTMLElement {
       this._syncingAll = false;
       this._render();
     }
+  }
+
+  async _openFullHistory(mac) {
+    if (!this._hass || !mac) return;
+    const veh = this._vehicles.find((v) => v.mac === mac);
+    this._fhModal = {
+      mac,
+      vehicleName: veh ? veh.vehicle_name : mac,
+      phase: "loading",
+      report: null,
+      error: null,
+      saveRaw: false,
+    };
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "bm6_pro/history_preview",
+        mac,
+      });
+      if (!this._fhModal || this._fhModal.mac !== mac) return;
+      if (!res || !res.ok) {
+        const t = this._t();
+        let errTxt = res?.error || "Unknown error";
+        if (errTxt === "integrity_failed") errTxt = t.fhErrIntegrity;
+        else if (errTxt === "away" || errTxt === "proxy_offline" || errTxt === "not_reachable") errTxt = t.fhErrOffline;
+        this._fhModal.phase = "error";
+        this._fhModal.error = errTxt;
+      } else {
+        this._fhModal.phase = "report";
+        this._fhModal.report = res;
+      }
+    } catch (err) {
+      if (!this._fhModal || this._fhModal.mac !== mac) return;
+      this._fhModal.phase = "error";
+      this._fhModal.error = err?.message || String(err);
+    }
+    this._render();
+  }
+
+  async _applyFullHistory(mode) {
+    if (!this._hass || !this._fhModal) return;
+    const { mac, saveRaw } = this._fhModal;
+    if (mode === "discard") {
+      this._fhModal = null;
+      this._render();
+      try {
+        await this._hass.callWS({ type: "bm6_pro/history_apply", mac, mode: "discard" });
+      } catch (_err) {}
+      return;
+    }
+    this._fhModal.phase = "applying";
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "bm6_pro/history_apply",
+        mac,
+        mode,
+        save_raw_dump: Boolean(saveRaw),
+      });
+      this._fhModal = null;
+      await this._loadDashboardOnly(false);
+      await this._loadAllHistories();
+    } catch (err) {
+      if (this._fhModal) {
+        this._fhModal.phase = "error";
+        this._fhModal.error = err?.message || String(err);
+      }
+    }
+    this._render();
   }
 
   _tickInPlace() {
@@ -1181,9 +1295,14 @@ class BM6ProPanel extends HTMLElement {
               <span class="meta-txt">${esc(v.mac)}</span>
             </div>
           </div>
-          <button class="btn-sync" data-sync-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online ? "disabled" : ""}>
-            ${isSyncing ? esc(t.syncing) : esc(t.sync)}
-          </button>
+          <div class="veh-actions">
+            <button class="btn-sync btn-fh" data-fh-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online || !v.live.in_box ? "disabled" : ""}>
+              ${esc(t.fullHistoryBtn)}
+            </button>
+            <button class="btn-sync" data-sync-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online ? "disabled" : ""}>
+              ${isSyncing ? esc(t.syncing) : esc(t.sync)}
+            </button>
+          </div>
         </div>
 
         <div class="adv-banner ${freshness.isStale ? "adv-stale" : ""}" style="background:${cStyle.bg}; border-color:${cStyle.border}; color:${cStyle.fg}">
@@ -1416,6 +1535,79 @@ class BM6ProPanel extends HTMLElement {
           }).join("")}
         </div>
         ${customPanelHtml}
+      </div>
+    `;
+  }
+
+  _buildFullHistoryModalHtml(t) {
+    const m = this._fhModal;
+    if (!m) return "";
+    let body = "";
+    if (m.phase === "loading") {
+      body = `<div class="fh-sub">${esc(t.fhDownloading)}</div>`;
+    } else if (m.phase === "applying") {
+      body = `<div class="fh-sub">${esc(t.fhApplying)}</div>`;
+    } else if (m.phase === "error") {
+      body = `
+        <div class="custom-err">${esc(m.error)}</div>
+        <div class="fh-actions">
+          <button class="fh-btn-sec" data-fh-apply="discard">${esc(t.fhClose)}</button>
+        </div>
+      `;
+    } else if (m.phase === "report" && m.report) {
+      const r = m.report;
+      const stats = r.history_stats || {};
+      const diffs = r.diffs || [];
+      const diffTableHtml = diffs.length > 0
+        ? `
+          <div class="fh-sub" style="font-weight:600">${esc(t.fhDiffListTitle)}</div>
+          <table class="fh-table">
+            <thead><tr><th>${esc(t.fhDiffColHour)}</th><th>${esc(t.fhDiffColBm6)}</th><th>${esc(t.fhDiffColHa)}</th><th>${esc(t.fhDiffColDelta)}</th></tr></thead>
+            <tbody>
+              ${diffs.slice(0, 10).map((d) => `
+                <tr>
+                  <td>${esc(fmtFullDate(d.hour))}</td>
+                  <td>${fmtNum(d.bm6_mean, 2)}V</td>
+                  <td>${fmtNum(d.ha_mean, 2)}V</td>
+                  <td>${d.delta > 0 ? "+" : ""}${fmtNum(d.delta, 3)}V</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        `
+        : "";
+      body = `
+        <div class="fh-sub">${esc(t.fhSamples)}: <strong>${esc(stats.parsed_samples ?? 0)}</strong> · ${esc(t.fhCoverage)}: ${esc(fmtFullDate(r.oldest_timestamp))} → ${esc(fmtFullDate(r.newest_timestamp))}</div>
+        <div class="fh-stats">
+          <div class="fh-stat"><span>${esc(t.fhMissing)}</span><strong>${esc(r.missing_hours)}h</strong></div>
+          <div class="fh-stat"><span>${esc(t.fhMatching)}</span><strong>${esc(r.matching_hours)}h</strong></div>
+          <div class="fh-stat"><span>${esc(t.fhDiffering)}</span><strong>${esc(r.differing_hours)}h</strong></div>
+        </div>
+        ${diffTableHtml}
+        <label class="fh-sub" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="fh-save-raw" ${m.saveRaw ? "checked" : ""}/>
+          ${esc(t.fhSaveRaw)}
+        </label>
+        <div class="fh-sub">${esc(t.fhNoteRecorder)}</div>
+        <div class="fh-actions">
+          <button class="fh-btn-sec" data-fh-apply="discard">${esc(t.fhDiscard)}</button>
+          <button class="fh-btn-primary" data-fh-apply="merge" ${r.missing_hours === 0 ? "disabled" : ""}>${esc(t.fhMerge)} (${esc(r.missing_hours)}h)</button>
+          <button class="fh-btn-warn" data-fh-apply="overwrite" ${r.completed_hours === 0 ? "disabled" : ""}>${esc(t.fhOverwrite)}</button>
+        </div>
+      `;
+    }
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(t.fhTitle)}</div>
+              <div class="fh-sub">${esc(m.vehicleName)} (${esc(m.mac)})</div>
+            </div>
+            ${m.phase !== "loading" && m.phase !== "applying" ? `<button class="fh-btn-sec" data-fh-apply="discard">✕</button>` : ""}
+          </div>
+          ${body}
+        </div>
       </div>
     `;
   }
@@ -1671,6 +1863,113 @@ class BM6ProPanel extends HTMLElement {
           justify-content: space-between;
           gap: 10px;
         }
+        .veh-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-shrink: 0;
+        }
+        .btn-fh {
+          background: transparent;
+          color: var(--primary-text-color);
+          border-color: var(--divider-color, rgba(0,0,0,0.22));
+        }
+        .fh-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 50;
+          background: rgba(0,0,0,0.52);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 16px;
+        }
+        .fh-modal {
+          width: min(560px, 100%);
+          max-height: 90vh;
+          overflow-y: auto;
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          border-radius: 14px;
+          border: 1px solid var(--divider-color, rgba(0,0,0,0.16));
+          padding: 18px;
+          box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .fh-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .fh-title { font-size: 16px; font-weight: 600; }
+        .fh-sub { font-size: 12px; color: var(--secondary-text-color); }
+        .fh-stats {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 8px;
+        }
+        .fh-stat {
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: var(--secondary-background-color, rgba(128,128,128,0.08));
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+        .fh-stat span { font-size: 11px; color: var(--secondary-text-color); }
+        .fh-stat strong { font-size: 16px; }
+        .fh-table {
+          width: 100%;
+          border-collapse: collapse;
+          font-size: 11.5px;
+        }
+        .fh-table th, .fh-table td {
+          text-align: left;
+          padding: 5px 6px;
+          border-bottom: 1px solid var(--divider-color, rgba(0,0,0,0.08));
+        }
+        .fh-table th { color: var(--secondary-text-color); font-weight: 600; }
+        .fh-actions {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: flex-end;
+          gap: 8px;
+          margin-top: 4px;
+        }
+        .fh-btn-primary {
+          background: var(--primary-color, #03a9f4);
+          color: #ffffff;
+          border: none;
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .fh-btn-warn {
+          background: #d32f2f;
+          color: #ffffff;
+          border: none;
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .fh-btn-sec {
+          background: transparent;
+          color: var(--primary-text-color);
+          border: 1px solid var(--divider-color, rgba(0,0,0,0.22));
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .fh-btn-primary:disabled, .fh-btn-warn:disabled { opacity: 0.45; cursor: not-allowed; }
         .veh-title-col { min-width: 0; }
         .veh-title-row {
           display: flex;
@@ -1955,6 +2254,7 @@ class BM6ProPanel extends HTMLElement {
       <main class="content">
         ${mainContent}
       </main>
+      ${this._buildFullHistoryModalHtml(t)}
     `;
 
     const menuBtn = this.shadowRoot.querySelector("ha-menu-button");
@@ -1982,6 +2282,15 @@ class BM6ProPanel extends HTMLElement {
 
     for (const btn of this.shadowRoot.querySelectorAll("[data-sync-mac]")) {
       btn.addEventListener("click", () => this._syncVehicle(btn.getAttribute("data-sync-mac")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-fh-mac]")) {
+      btn.addEventListener("click", () => this._openFullHistory(btn.getAttribute("data-fh-mac")));
+    }
+    this.shadowRoot.getElementById("fh-save-raw")?.addEventListener("change", (ev) => {
+      if (this._fhModal) this._fhModal.saveRaw = Boolean(ev.target.checked);
+    });
+    for (const btn of this.shadowRoot.querySelectorAll("[data-fh-apply]")) {
+      btn.addEventListener("click", () => this._applyFullHistory(btn.getAttribute("data-fh-apply")));
     }
     for (const sel of this.shadowRoot.querySelectorAll(".crank-select")) {
       sel.addEventListener("change", (ev) => {

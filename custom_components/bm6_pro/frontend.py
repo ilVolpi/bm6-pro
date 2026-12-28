@@ -509,7 +509,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, poll countdown, and cranking data."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.2"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.3"))
     connection.send_result(
         msg["id"],
         {
@@ -820,6 +820,55 @@ async def ws_bm6_history(
     )
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "bm6_pro/history_preview",
+        vol.Required("mac"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_bm6_history_preview(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Download full BM6 flash history and return a diff report against HA Recorder LTS."""
+    mac = str(msg["mac"]).strip().upper()
+    coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
+    if coord is None:
+        connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
+        return
+    result = await coord.async_preview_full_history()
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "bm6_pro/history_apply",
+        vol.Required("mac"): str,
+        vol.Required("mode"): vol.In(["merge", "overwrite", "discard"]),
+        vol.Optional("save_raw_dump", default=False): bool,
+    }
+)
+@websocket_api.async_response
+async def ws_bm6_history_apply(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Apply (merge/overwrite) or discard the cached full-history preview."""
+    mac = str(msg["mac"]).strip().upper()
+    coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
+    if coord is None:
+        connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
+        return
+    result = await coord.async_apply_history_preview(
+        mode=str(msg["mode"]),
+        save_raw_dump=bool(msg.get("save_raw_dump", False)),
+    )
+    connection.send_result(msg["id"], result)
+
+
 async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
     """Register static assets, WebSocket commands, and the BM6 Pro sidebar panel."""
     domain_data = hass.data.setdefault(DOMAIN, {})
@@ -827,6 +876,8 @@ async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
     if not domain_data.get("_ws_registered"):
         websocket_api.async_register_command(hass, ws_bm6_dashboard)
         websocket_api.async_register_command(hass, ws_bm6_history)
+        websocket_api.async_register_command(hass, ws_bm6_history_preview)
+        websocket_api.async_register_command(hass, ws_bm6_history_apply)
         domain_data["_ws_registered"] = True
 
     if not domain_data.get("_static_registered") and FRONTEND_DIR.is_dir():
