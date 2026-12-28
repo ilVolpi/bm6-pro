@@ -411,6 +411,8 @@ class BM6ProPanel extends HTMLElement {
     this._histZoomByMac = {};
     this._histPanMsByMac = {};
     this._isDraggingHist = false;
+    this._activeDrag = null;
+    this._dragRaf = 0;
     this._range = "24h";
     this._customOpen = false;
     this._customRelVal = 30;
@@ -1135,14 +1137,23 @@ class BM6ProPanel extends HTMLElement {
     return { pts, segments, visualGaps, periodMs, isRaw, tMin, tMax, zoom, panMs, winMs };
   }
 
+  _getFsBox() {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const W = Math.max(320, Math.min(1720, Math.round(vw * 0.90)));
+    const H = Math.max(260, Math.min(900, Math.round(vh * 0.64)));
+    return { W, H };
+  }
+
   _buildHistorySvg(v, t, isFullscreen = false) {
     const hist = this._historyByMac[v.mac] || { points: [] };
     const { pts, segments, visualGaps, tMin, tMax, zoom } = this._computeHistorySegmentsAndGaps(v, hist);
     if (pts.length < 1) {
       return `<div class="empty-chart">${esc(t.noHistory)}</div>`;
     }
-    const W = isFullscreen ? 1200 : 420;
-    const H = isFullscreen ? 500 : 132;
+    const fsBox = isFullscreen ? this._getFsBox() : null;
+    const W = fsBox ? fsBox.W : 420;
+    const H = fsBox ? fsBox.H : 132;
     const padL = isFullscreen ? 52 : 40;
     const padR = isFullscreen ? 14 : 10;
     const padT = isFullscreen ? 16 : 12;
@@ -1232,13 +1243,25 @@ class BM6ProPanel extends HTMLElement {
     }).join("");
 
     const clipId = `hist-clip-${v.mac.replace(/:/g, "")}-${isFullscreen ? "fs" : "c"}`;
+    const xGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+    const yGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+    const gridHtml = [
+      ...yGridFracs.map((f) => {
+        const gy = (padT + plotH * f).toFixed(1);
+        return `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+      }),
+      ...xGridFracs.map((f) => {
+        const gx = (padL + plotW * f).toFixed(1);
+        return `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+      }),
+    ].join("");
     return `
       <div class="chart-wrap ${isFullscreen ? "fs-chart-wrap" : ""} ${zoom > 1 ? "live-drag-wrap" : ""}" data-chart="history" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
-        <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="${isFullscreen ? "xMidYMid meet" : "none"}">
           <defs><clipPath id="${clipId}"><rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}"/></clipPath></defs>
           <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
-          <line x1="${padL}" y1="${yOf(yMid).toFixed(1)}" x2="${W - padR}" y2="${yOf(yMid).toFixed(1)}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
           <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
+          ${gridHtml}
           ${refLine(th.charge, "#fbc02d", "4,3")}
           ${refLine(th.asap, "#ef5350", "4,3")}
           <g clip-path="url(#${clipId})">
@@ -1513,12 +1536,13 @@ class BM6ProPanel extends HTMLElement {
       if (!vehicle) continue;
 
       const isFs = wrap.getAttribute("data-fs") === "1";
+      const fsBox = isFs ? this._getFsBox() : null;
       const padL = isFs ? (kind === "live" ? 54 : 52) : (kind === "live" ? 44 : 40);
       const padR = isFs ? 14 : (kind === "live" ? 12 : 10);
       const padT = isFs ? 16 : (kind === "live" ? 14 : 12);
       const padB = isFs ? 26 : (kind === "live" ? 24 : 22);
-      const W = isFs ? 1200 : 420;
-      const H = isFs ? 500 : (kind === "history" ? 132 : 122);
+      const W = fsBox ? fsBox.W : 420;
+      const H = fsBox ? fsBox.H : (kind === "history" ? 132 : 122);
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
 
@@ -1648,51 +1672,52 @@ class BM6ProPanel extends HTMLElement {
       svg.addEventListener("mouseleave", onLeave);
 
       if (kind === "live" || (kind === "history" && Number(this._histZoomByMac[mac] || 1) > 1)) {
-        let dragStartX = null;
-        let startPanMs = 0;
         const panMap = kind === "live" ? this._livePanMsByMac : this._histPanMsByMac;
-        const onDragMove = (ev) => {
-          if (dragStartX === null) return;
-          const curX = ev.touches ? ev.touches[0].clientX : ev.clientX;
+        const onDown = (ev) => {
+          const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
           const rect = svg.getBoundingClientRect();
           if (rect.width <= 0) return;
-          const dxPx = curX - dragStartX;
-          if (Math.abs(dxPx) < 4) return;
           const dataInfo = kind === "live"
             ? this._computeLiveChartData(vehicle)
             : this._computeHistorySegmentsAndGaps(vehicle, this._historyByMac[mac] || { points: [] });
-          const deltaMs = -(dxPx / (rect.width * (plotW / W))) * dataInfo.winMs;
-          panMap[mac] = startPanMs + deltaMs;
-          if (kind === "live") {
-            const { pts, yMin, yMax, tMin, tMax } = this._computeLiveChartData(vehicle);
-            const polyEl = svg.querySelector("polyline");
-            if (polyEl && pts.length >= 2) {
-              const tSpan = Math.max(1, tMax - tMin);
-              const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
-              const yOf = (val) => padT + (1 - (val - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
-              polyEl.setAttribute("points", pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(" "));
-            }
-          } else {
-            this._render();
-          }
-        };
-        const onUp = () => {
-          window.removeEventListener("mousemove", onDragMove);
-          window.removeEventListener("touchmove", onDragMove);
-          window.removeEventListener("mouseup", onUp);
-          window.removeEventListener("touchend", onUp);
-          if (dragStartX !== null) {
-            dragStartX = null;
-            this._isDraggingLive = false;
-            this._isDraggingHist = false;
-            this._render();
-          }
-        };
-        const onDown = (ev) => {
-          dragStartX = ev.touches ? ev.touches[0].clientX : ev.clientX;
-          startPanMs = Number(panMap[mac] || 0);
+          this._activeDrag = {
+            kind,
+            mac,
+            startX: clientX,
+            startPanMs: Number(panMap[mac] || 0),
+            pxWidth: rect.width * (plotW / W),
+            winMs: dataInfo.winMs,
+          };
           if (kind === "live") this._isDraggingLive = true;
           else this._isDraggingHist = true;
+
+          const onDragMove = (mv) => {
+            const d = this._activeDrag;
+            if (!d) return;
+            const curX = mv.touches ? mv.touches[0].clientX : mv.clientX;
+            const dxPx = curX - d.startX;
+            if (Math.abs(dxPx) < 3) return;
+            const targetMap = d.kind === "live" ? this._livePanMsByMac : this._histPanMsByMac;
+            targetMap[d.mac] = d.startPanMs - (dxPx / Math.max(1, d.pxWidth)) * d.winMs;
+            if (!this._dragRaf) {
+              this._dragRaf = requestAnimationFrame(() => {
+                this._dragRaf = 0;
+                this._render();
+              });
+            }
+          };
+          const onUp = () => {
+            window.removeEventListener("mousemove", onDragMove);
+            window.removeEventListener("touchmove", onDragMove);
+            window.removeEventListener("mouseup", onUp);
+            window.removeEventListener("touchend", onUp);
+            if (this._activeDrag) {
+              this._activeDrag = null;
+              this._isDraggingLive = false;
+              this._isDraggingHist = false;
+              this._render();
+            }
+          };
           window.addEventListener("mousemove", onDragMove);
           window.addEventListener("touchmove", onDragMove, { passive: true });
           window.addEventListener("mouseup", onUp);
@@ -1809,9 +1834,10 @@ class BM6ProPanel extends HTMLElement {
 
   _buildLiveSvgHtml(v, t, isFullscreen = false) {
     const ls = v.live_session || {};
-    const { pts, winKey, scaleKey, panMs, yMin, yMax, tMin, tMax } = this._computeLiveChartData(v);
-    const W = isFullscreen ? 1200 : 420;
-    const H = isFullscreen ? 500 : 122;
+    const { pts, winKey, panMs, yMin, yMax, tMin, tMax } = this._computeLiveChartData(v);
+    const fsBox = isFullscreen ? this._getFsBox() : null;
+    const W = fsBox ? fsBox.W : 420;
+    const H = fsBox ? fsBox.H : 122;
     const padL = isFullscreen ? 54 : 44;
     const padR = isFullscreen ? 14 : 12;
     const padT = isFullscreen ? 16 : 14;
@@ -1830,12 +1856,24 @@ class BM6ProPanel extends HTMLElement {
         const d = new Date(ms);
         return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
       };
+      const xGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+      const yGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+      const gridHtml = [
+        ...yGridFracs.map((f) => {
+          const gy = (padT + plotH * f).toFixed(1);
+          return `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+        }),
+        ...xGridFracs.map((f) => {
+          const gx = (padL + plotW * f).toFixed(1);
+          return `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+        }),
+      ].join("");
       chartHtml = `
         <div class="chart-wrap live-drag-wrap ${isFullscreen ? "fs-chart-wrap" : ""}" data-chart="live" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
-          <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+          <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="${isFullscreen ? "xMidYMid meet" : "none"}">
             <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
-            <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="3,3" opacity="0.5"/>
             <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
+            ${gridHtml}
             <polyline points="${poly}" fill="none" stroke="#03a9f4" stroke-width="2" stroke-linejoin="round"/>
             <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>
             <circle class="hover-dot" cx="0" cy="0" r="3.5" fill="#03a9f4" stroke="var(--card-background-color)" stroke-width="1.5" style="display:none"/>
@@ -1850,16 +1888,12 @@ class BM6ProPanel extends HTMLElement {
         </div>
       `;
     }
-    const scaleBtns = [["auto", "Auto"], ["0.1", "±0.1V"], ["0.5", "±0.5V"], ["full", "11.5–15V"]];
     const winBtns = [["1m", "1m"], ["5m", "5m"], ["15m", "15m"], ["all", t.rangeAll]];
     const controlsHtml = `
       <div class="live-controls">
         <div class="live-ctrl-grp">
           ${winBtns.map(([k, lbl]) => `<button class="live-chip ${winKey === k ? "active" : ""}" data-live-win="${k}" data-mac="${esc(v.mac)}">${esc(lbl)}</button>`).join("")}
           ${panMs < 0 ? `<button class="live-chip active" data-live-follow="${esc(v.mac)}">${esc(t.liveFollowBtn)}</button>` : ""}
-        </div>
-        <div class="live-ctrl-grp">
-          ${scaleBtns.map(([k, lbl]) => `<button class="live-chip ${scaleKey === k ? "active" : ""}" data-live-scale="${k}" data-mac="${esc(v.mac)}">${esc(lbl)}</button>`).join("")}
         </div>
       </div>
     `;
@@ -2395,7 +2429,7 @@ class BM6ProPanel extends HTMLElement {
           flex-wrap: wrap;
           gap: 6px;
         }
-        .live-fs-modal {
+        .fh-modal.live-fs-modal {
           width: 96vw;
           max-width: 1800px;
           height: 92vh;
