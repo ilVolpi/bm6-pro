@@ -27,6 +27,7 @@ from .const import (
     CONF_BATTERY_TYPE,
     CONF_CUSTOM_V_0,
     CONF_CUSTOM_V_100,
+    CONF_HISTORY_RECONCILE_HOURS,
     CONF_HISTORY_SYNC,
     CONF_MAC,
     CONF_MAX_CONCURRENT_BLE,
@@ -39,6 +40,7 @@ from .const import (
     DEFAULT_BATTERY_TYPE,
     DEFAULT_CUSTOM_V_0,
     DEFAULT_CUSTOM_V_100,
+    DEFAULT_HISTORY_RECONCILE_HOURS,
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
     DEFAULT_OFFLINE_MODE,
@@ -384,6 +386,7 @@ class BM6ProOptionsFlow(OptionsFlow):
         cur_conc = opts.get(CONF_MAX_CONCURRENT_BLE, data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE))
         cur_mode = opts.get(CONF_OFFLINE_MODE, data.get(CONF_OFFLINE_MODE, DEFAULT_OFFLINE_MODE))
         cur_hist = opts.get(CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC))
+        cur_rec = opts.get(CONF_HISTORY_RECONCILE_HOURS, data.get(CONF_HISTORY_RECONCILE_HOURS, DEFAULT_HISTORY_RECONCILE_HOURS))
         cur_raw = opts.get(CONF_RAW_HISTORY_DUMP, data.get(CONF_RAW_HISTORY_DUMP, DEFAULT_RAW_HISTORY_DUMP))
 
         return self.async_show_form(
@@ -419,6 +422,9 @@ class BM6ProOptionsFlow(OptionsFlow):
                         OFFLINE_MODE_OPTIONS
                     ),
                     vol.Required(CONF_HISTORY_SYNC, default=cur_hist): bool,
+                    vol.Required(CONF_HISTORY_RECONCILE_HOURS, default=cur_rec): vol.All(
+                        vol.Coerce(int), vol.Range(min=0, max=24)
+                    ),
                     vol.Required(CONF_RAW_HISTORY_DUMP, default=cur_raw): bool,
                 }
             ),

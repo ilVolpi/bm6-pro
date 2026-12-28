@@ -50,6 +50,7 @@
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
           "offline_mode": "Comportamento quando Fuori portata",
           "history_sync": "Scarica storico offline al rientro",
+          "history_reconcile_hours": "Riallinea automaticamente storico LTS con flash BM6 ogni N ore (0 = off, 1-24)",
           "raw_history_dump": "Archivia dump flash grezzi (.json.gz fuori da /www/)"
         },
         "description": "Veicolo: **{name}** — MAC: `{mac}`. Per sostituire il MAC del BM6 mantenendo lo storico, usa l'azione Riconfigura dal menu dell'integrazione."
@@ -65,6 +66,9 @@
     "button": {
       "sync_now": {
         "name": "Sincronizza Ora"
+      },
+      "sync_full_history": {
+        "name": "Sincronizza Storico Completo"
       }
     },
     "sensor": {

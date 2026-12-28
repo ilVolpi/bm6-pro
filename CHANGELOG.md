@@ -2,6 +2,22 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.8.4] - 2026-12-28
+### Added
+- **Dedicated `Live NOW` GATT Streaming Mode & CSV Export (`bm6_protocol.py`, `coordinator.py`, `frontend.py`, `bm6-pro-panel.js`):**
+  - Added time-bounded `Live NOW` sessions (`5 / 10 / 15 / 30 / 60 min`, `2h / 6h / 12h / 24h`) with manual Stop, automatic BLE reconnect on transient drops, and `Away` protection while connected.
+  - Streams `d15507` every `2 s` into `/config/bm6_pro_live/<mac>_<timestamp>.csv` (`timestamp_utc,voltage,voltage_25c,soc,temperature,charging_flag,device_flag`) with an in-card live sparkline and one-click **Download CSV**, while feeding HA Recorder strictly at the normal `scan_interval` cadence.
+- **Configurable Periodic LTS Flash Reconciliation (`config_flow.py`, `coordinator.py`, `const.py`, `strings.json`, `translations/`):**
+  - Added `history_reconcile_hours` option (`0` = off, `1–24 h`) to automatically reconcile recent Home Assistant hourly Long-Term Statistics against the BM6's 2-minute flash memory (`overwrite_existing=True`) with minimal BLE overhead.
+
+## [0.8.3] - 2026-12-28
+### Added
+- **Two-Phase Full Flash History Report & Merge/Overwrite Workflow (`coordinator.py`, `frontend.py`, `bm6-pro-panel.js`):**
+  - Added `bm6_pro/history_preview` and `bm6_pro/history_apply` WebSocket commands plus a **Full History** (`Storico`) button and interactive modal on each vehicle card.
+  - Downloads full `d15505` flash history (up to `65,535` records), verifies `fffefe` integrity, compares completed hourly buckets against Home Assistant Recorder LTS (`Missing`, `Matching`, `Differing` hours with top delta breakdown), and lets the user **Merge Missing**, **Overwrite Differing**, or **Discard** from RAM cache without re-polling over BLE.
+- **Diagnostic `Sync Full History` Button (`button.py`, `strings.json`, `translations/`):**
+  - Added a localized `Sync Full History` (`Sincronizza Storico Completo`) diagnostic button entity on each BM6 device for non-destructive (`overwrite_existing=False`) full-flash backfill.
+
 ## [0.8.2] - 2026-12-28
 ### Improved
 - **BLE Proxy Connection Hardening (`bm6_protocol.py`, `coordinator.py`, `const.py`):**

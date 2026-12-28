@@ -6,7 +6,7 @@
 
 A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
 
-> **Release (`v0.8.2`):** Includes BLE proxy connection hardening (per-proxy semaphores for multi-proxy parallelism, dynamic retry failover, fail-fast disconnect teardown, adaptive post-error cooldown, and stuck-slot diagnostics), the mobile-responsive `BM6 Pro` sidebar dashboard (`1h / 12h / 24h / 7d / 30d / All / Custom` adaptive history, live radial poll countdown rings, honest gap segmentation), native Home Assistant Device Triggers, recalibrated lead-acid chemistry thresholds, and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
+> **Release (`v0.8.4`):** Adds **Two-Phase Full Flash History Report & Merge/Overwrite** (`Full History` modal + `Sync Full History` diagnostic button), configurable **Auto-Reconcile LTS History (`0–24 h`)**, and dedicated **Live NOW** time-bounded GATT streaming (`5 min – 24 h`) with CSV logging and live UI sparkline — building on `v0.8.2` BLE proxy hardening, the mobile-responsive `BM6 Pro` sidebar dashboard, native HA Device Triggers, and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 
@@ -33,6 +33,7 @@ When at least one BM6 sensor is configured, **BM6 Pro** automatically appears in
 - **Chemistry-Calibrated Voltage Gauge:** Colored arc zones mapped dynamically to each vehicle's exact battery profile (`Lead-Acid`, `AGM`, `EFB`, `GEL`, `LiFePO4`, `Custom`), alongside SoC, Temperature, State, and Drift/Lockout guard.
 - **Interactive Adaptive Voltage Trend (`1h / 12h / 24h / 7d / 30d / All / Custom`):** Automatically switches between raw Recorder states (`<= 6h` for exact per-poll precision), `5-minute` stats (`<= 48h`), `hourly` LTS (`<= 45d`), and `daily`/`weekly` LTS (`All`), with gap segmentation and Yellow/Red threshold guides.
 - **Interactive 100 Hz Cranking Waveform:** Plots the captured starter voltage dip (`10 ms/sample`), highlights the minimum voltage, and lets you browse archived cranking events.
+- **Full History Report & `Live NOW` Streaming:** Compare the BM6's 2-minute flash memory directly against Home Assistant Recorder LTS (`Missing / Matching / Differing` hours) and choose **Merge Missing**, **Overwrite Differing**, or **Discard**; or launch a dedicated time-bounded **Live NOW** (`5 min – 24 h`) stream with a live sparkline and one-click CSV export (`/config/bm6_pro_live/`).
 
 *Tip:* To hide the sidebar entry for an individual user account, press and hold the Home Assistant sidebar header (or go to **Profile → Change the order and hide items from the sidebar**).
 
@@ -73,6 +74,7 @@ Direct raw Blueprint URL (for manual import in **Settings → Automations & Scen
 | **Compensated Voltage (25°C)** | `sensor` (`V`) | Diagnostic | Temperature-normalized resting voltage (`+1.2 mV/°C` OCV lead-acid compensation) |
 | **BLE Signal (RSSI)** | `sensor` (`dBm`) | Diagnostic | Passive BLE signal strength |
 | **Sync Now** | `button` | Diagnostic | Triggers an immediate serialized BLE poll (`80` history records + cranking + live) |
+| **Sync Full History** | `button` | Diagnostic | Downloads full BM6 flash history (`65,535` max) and merges only missing hours into Recorder LTS |
 
 ---
 

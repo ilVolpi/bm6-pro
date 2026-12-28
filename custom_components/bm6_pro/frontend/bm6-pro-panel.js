@@ -12,6 +12,39 @@ const I18N = {
     syncAll: "Sync All",
     sync: "Sync",
     syncing: "Syncing...",
+    fullHistoryBtn: "Full History",
+    fhTitle: "Full Flash History Report",
+    fhDownloading: "Downloading full BM6 flash history (~35–40 s)...",
+    fhApplying: "Applying changes to Home Assistant Recorder...",
+    fhSamples: "Valid samples",
+    fhCoverage: "Coverage",
+    fhMissing: "Missing in HA",
+    fhMatching: "Matching",
+    fhDiffering: "Differing",
+    fhDiffListTitle: "Top differing hours (BM6 vs HA Recorder)",
+    fhDiffColHour: "Hour (UTC)",
+    fhDiffColBm6: "BM6",
+    fhDiffColHa: "HA",
+    fhDiffColDelta: "Delta",
+    fhSaveRaw: "Also archive raw .json.gz dump",
+    fhMerge: "Merge Missing",
+    fhOverwrite: "Overwrite Differing",
+    fhDiscard: "Discard",
+    fhClose: "Close",
+    fhNoteRecorder: "Updates Home Assistant Long-Term Statistics (hourly buckets). Raw 1h states are not modified.",
+    fhErrIntegrity: "Flash integrity check failed — transfer incomplete or corrupted.",
+    fhErrOffline: "Vehicle is unreachable (Away or BLE Proxy offline).",
+    liveNowBtn: "Live NOW",
+    liveStopBtn: "Stop Live",
+    liveTitle: "Dedicated Live NOW Stream",
+    liveDuration: "Session duration",
+    liveStart: "Start Live Stream",
+    liveSamples: "Samples",
+    liveCsvBtn: "Download CSV",
+    liveFullscreenBtn: "Fullscreen",
+    liveFollowBtn: "Follow Live",
+    liveDragHint: "Drag left/right to pan",
+    liveWarning: "Holds 1 BLE GATT slot open for the selected duration. HA Recorder continues logging at your normal polling interval; all high-frequency samples are saved to CSV.",
     refresh: "Refresh",
     noVehicles: "No BM6 Pro vehicles configured yet.",
     addHint: "Add a BM6 sensor in Settings → Devices & Services → BM6 Pro Battery Monitor.",
@@ -110,6 +143,39 @@ const I18N = {
     syncAll: "Sync Tutti",
     sync: "Sincronizza",
     syncing: "Sync...",
+    fullHistoryBtn: "Storico",
+    fhTitle: "Report Storico Completo Flash",
+    fhDownloading: "Scaricamento storico completo dal BM6 (~35–40 s)...",
+    fhApplying: "Applicazione su Home Assistant Recorder...",
+    fhSamples: "Campioni validi",
+    fhCoverage: "Copertura",
+    fhMissing: "Mancanti in HA",
+    fhMatching: "Coincidenti",
+    fhDiffering: "Divergenti",
+    fhDiffListTitle: "Principali ore divergenti (BM6 vs HA Recorder)",
+    fhDiffColHour: "Ora (UTC)",
+    fhDiffColBm6: "BM6",
+    fhDiffColHa: "HA",
+    fhDiffColDelta: "Delta",
+    fhSaveRaw: "Archivia anche dump raw .json.gz",
+    fhMerge: "Unisci Mancanti",
+    fhOverwrite: "Sovrascrivi Divergenti",
+    fhDiscard: "Scarta",
+    fhClose: "Chiudi",
+    fhNoteRecorder: "Aggiorna le Long-Term Statistics orarie di Home Assistant. Gli stati grezzi <= 6h non vengono modificati.",
+    fhErrIntegrity: "Verifica integrità fallita — trasferimento incompleto o corrotto.",
+    fhErrOffline: "Veicolo non raggiungibile (Fuori portata o Proxy BLE offline).",
+    liveNowBtn: "Live NOW",
+    liveStopBtn: "Stop Live",
+    liveTitle: "Stream Live NOW Dedicato",
+    liveDuration: "Durata sessione",
+    liveStart: "Avvia Stream Live",
+    liveSamples: "Campioni",
+    liveCsvBtn: "Scarica CSV",
+    liveFullscreenBtn: "Schermo intero",
+    liveFollowBtn: "Torna Live",
+    liveDragHint: "Trascina dx/sx per scorrere",
+    liveWarning: "Mantiene occupato 1 slot GATT BLE per la durata scelta. Il Recorder di HA continua al normale intervallo di polling; tutti i campioni ad alta frequenza vanno nel CSV.",
     refresh: "Aggiorna",
     noVehicles: "Nessun veicolo BM6 Pro configurato.",
     addHint: "Aggiungi un sensore BM6 in Impostazioni → Dispositivi e servizi → BM6 Pro Battery Monitor.",
@@ -328,12 +394,25 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.8.1";
+    this._version = "0.8.4";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};
     this._syncingMacs = new Set();
     this._syncingAll = false;
+    this._fhModal = null;
+    this._liveModal = null;
+    this._liveFullscreenMac = null;
+    this._liveScaleByMac = {};
+    this._liveWinByMac = {};
+    this._livePanMsByMac = {};
+    this._isDraggingLive = false;
+    this._histFullscreenMac = null;
+    this._histZoomByMac = {};
+    this._histPanMsByMac = {};
+    this._isDraggingHist = false;
+    this._activeDrag = null;
+    this._dragRaf = 0;
     this._range = "24h";
     this._customOpen = false;
     this._customRelVal = 30;
@@ -454,7 +533,7 @@ class BM6ProPanel extends HTMLElement {
     }
     if (reRender) {
       const focusedInCustom = Boolean(this.shadowRoot?.activeElement?.closest?.(".custom-panel"));
-      if (!focusedInCustom) {
+      if (!focusedInCustom && !this._isDraggingLive) {
         this._render();
       } else {
         this._updateCountdownsInPlace();
@@ -602,16 +681,159 @@ class BM6ProPanel extends HTMLElement {
     }
   }
 
+  async _openFullHistory(mac) {
+    if (!this._hass || !mac) return;
+    const veh = this._vehicles.find((v) => v.mac === mac);
+    this._fhModal = {
+      mac,
+      vehicleName: veh ? veh.vehicle_name : mac,
+      phase: "loading",
+      report: null,
+      error: null,
+      saveRaw: false,
+    };
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "bm6_pro/history_preview",
+        mac,
+      });
+      if (!this._fhModal || this._fhModal.mac !== mac) return;
+      if (!res || !res.ok) {
+        const t = this._t();
+        let errTxt = res?.error || "Unknown error";
+        if (errTxt === "integrity_failed") errTxt = t.fhErrIntegrity;
+        else if (errTxt === "away" || errTxt === "proxy_offline" || errTxt === "not_reachable") errTxt = t.fhErrOffline;
+        this._fhModal.phase = "error";
+        this._fhModal.error = errTxt;
+      } else {
+        this._fhModal.phase = "report";
+        this._fhModal.report = res;
+      }
+    } catch (err) {
+      if (!this._fhModal || this._fhModal.mac !== mac) return;
+      this._fhModal.phase = "error";
+      this._fhModal.error = err?.message || String(err);
+    }
+    this._render();
+  }
+
+  async _applyFullHistory(mode) {
+    if (!this._hass || !this._fhModal) return;
+    const { mac, saveRaw } = this._fhModal;
+    if (mode === "discard") {
+      this._fhModal = null;
+      this._render();
+      try {
+        await this._hass.callWS({ type: "bm6_pro/history_apply", mac, mode: "discard" });
+      } catch (_err) {}
+      return;
+    }
+    this._fhModal.phase = "applying";
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "bm6_pro/history_apply",
+        mac,
+        mode,
+        save_raw_dump: Boolean(saveRaw),
+      });
+      this._fhModal = null;
+      await this._loadDashboardOnly(false);
+      await this._loadAllHistories();
+    } catch (err) {
+      if (this._fhModal) {
+        this._fhModal.phase = "error";
+        this._fhModal.error = err?.message || String(err);
+      }
+    }
+    this._render();
+  }
+
+  _openLiveModal(mac) {
+    const veh = this._vehicles.find((v) => v.mac === mac);
+    this._liveModal = {
+      mac,
+      vehicleName: veh ? veh.vehicle_name : mac,
+      durationMin: 15,
+    };
+    this._render();
+  }
+
+  async _startLiveSession() {
+    if (!this._hass || !this._liveModal) return;
+    const { mac, durationMin } = this._liveModal;
+    this._liveModal = null;
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "bm6_pro/live_start",
+        mac,
+        duration_minutes: Number(durationMin) || 15,
+      });
+      await this._loadDashboardOnly(false);
+    } catch (err) {
+      console.error("BM6 Pro Live NOW start failed:", err);
+    }
+  }
+
+  async _extendLiveSession(mac, addMinutes) {
+    if (!this._hass || !mac) return;
+    try {
+      await this._hass.callWS({
+        type: "bm6_pro/live_extend",
+        mac,
+        add_minutes: Number(addMinutes) || 5,
+      });
+      await this._loadDashboardOnly(true);
+    } catch (err) {
+      console.error("BM6 Pro Live NOW extend failed:", err);
+    }
+  }
+
+  async _stopLiveSession(mac) {
+    if (!this._hass || !mac) return;
+    try {
+      await this._hass.callWS({ type: "bm6_pro/live_stop", mac });
+      await this._loadDashboardOnly(false);
+    } catch (err) {
+      console.error("BM6 Pro Live NOW stop failed:", err);
+    }
+  }
+
+  async _downloadLiveCsv(mac) {
+    if (!this._hass || !mac) return;
+    try {
+      const res = await this._hass.callWS({ type: "bm6_pro/live_csv", mac });
+      if (!res || !res.ok || !res.csv_text) return;
+      const blob = new Blob([res.csv_text], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || "bm6_live.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("BM6 Pro CSV download failed:", err);
+    }
+  }
+
   _tickInPlace() {
     if (!this._renderedOnce || !this._vehicles.length) return;
     this._tickCount += 1;
     const anyDue = this._updateCountdownsInPlace();
+    const anyLiveSession = this._vehicles.some((v) => v.live_session?.active);
 
     if (this._tickCount % 15 === 0) {
       this._updateRelativeTimesInPlace();
     }
 
-    if (anyDue && (Date.now() - this._lastDueFetchMs) >= 5000) {
+    if (
+      (anyDue && (Date.now() - this._lastDueFetchMs) >= 5000) ||
+      (anyLiveSession && this._tickCount % 2 === 0 && !this._isDraggingLive)
+    ) {
       this._lastDueFetchMs = Date.now();
       this._loadDashboardOnly(true).catch(() => {});
     }
@@ -846,20 +1068,36 @@ class BM6ProPanel extends HTMLElement {
     const visualGaps = [];
 
     const lastPt = pts.length > 0 ? pts[pts.length - 1] : null;
-    const tMin = pts.length > 0
+    const fullTMin = pts.length > 0
       ? (hist.window_start_ms ? Math.min(hist.window_start_ms, pts[0].t) : pts[0].t)
       : (hist.window_start_ms || 0);
-    const tMax = pts.length > 0
+    const fullTMax = pts.length > 0
       ? (hist.window_end_ms ? Math.max(hist.window_end_ms, lastPt.t) : lastPt.t)
       : (hist.window_end_ms || 0);
+    const fullSpan = Math.max(1, fullTMax - fullTMin);
+    const zoom = Number(this._histZoomByMac[v.mac] || 1);
+    let panMs = Number(this._histPanMsByMac[v.mac] || 0);
+    const winMs = zoom > 1 ? fullSpan / zoom : fullSpan;
+    let tMin = fullTMin;
+    let tMax = fullTMax;
+    if (zoom > 1 && fullSpan > 1) {
+      const minPan = -(fullSpan - winMs);
+      panMs = clamp(panMs, minPan, 0);
+      this._histPanMsByMac[v.mac] = panMs;
+      tMax = fullTMax + panMs;
+      tMin = tMax - winMs;
+    } else {
+      panMs = 0;
+      this._histPanMsByMac[v.mac] = 0;
+    }
 
     // Leading gap when an explicit gap covers the start of the window before the first point
-    if (pts.length > 0 && (pts[0].t - tMin) >= minOverlapMs) {
+    if (pts.length > 0 && (pts[0].t - fullTMin) >= minOverlapMs) {
       const coversLeft = explicitGaps.some(
-        (g) => (Math.min(g.end_ms, pts[0].t) - Math.max(g.start_ms, tMin)) >= minOverlapMs
+        (g) => (Math.min(g.end_ms, pts[0].t) - Math.max(g.start_ms, fullTMin)) >= minOverlapMs
       );
       if (coversLeft) {
-        visualGaps.push({ start: tMin, end: pts[0].t, kind: "leading" });
+        visualGaps.push({ start: fullTMin, end: pts[0].t, kind: "leading" });
       }
     }
 
@@ -886,31 +1124,40 @@ class BM6ProPanel extends HTMLElement {
     }
 
     // Trailing gap only when cutoff falls inside the requested window (avoids false gaps on past custom windows)
-    const hasTrailingCutoff = hist.cutoff_ms !== null && hist.cutoff_ms !== undefined && hist.cutoff_ms < tMax;
+    const hasTrailingCutoff = hist.cutoff_ms !== null && hist.cutoff_ms !== undefined && hist.cutoff_ms < fullTMax;
     if (
       lastPt
       && (!hist.is_live || !v.live?.is_live)
       && hasTrailingCutoff
-      && (tMax - lastPt.t) > Math.max(isRaw ? 60000 : periodMs, 5 * 60 * 1000)
+      && (fullTMax - lastPt.t) > Math.max(isRaw ? 60000 : periodMs, 5 * 60 * 1000)
     ) {
-      visualGaps.push({ start: lastPt.t, end: tMax, kind: "trailing" });
+      visualGaps.push({ start: lastPt.t, end: fullTMax, kind: "trailing" });
     }
 
-    return { pts, segments, visualGaps, periodMs, isRaw, tMin, tMax };
+    return { pts, segments, visualGaps, periodMs, isRaw, tMin, tMax, zoom, panMs, winMs };
   }
 
-  _buildHistorySvg(v, t) {
+  _getFsBox() {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const W = Math.max(320, Math.min(1720, Math.round(vw * 0.90)));
+    const H = Math.max(260, Math.min(900, Math.round(vh * 0.64)));
+    return { W, H };
+  }
+
+  _buildHistorySvg(v, t, isFullscreen = false) {
     const hist = this._historyByMac[v.mac] || { points: [] };
-    const { pts, segments, visualGaps, tMin, tMax } = this._computeHistorySegmentsAndGaps(v, hist);
+    const { pts, segments, visualGaps, tMin, tMax, zoom } = this._computeHistorySegmentsAndGaps(v, hist);
     if (pts.length < 1) {
       return `<div class="empty-chart">${esc(t.noHistory)}</div>`;
     }
-    const W = 420;
-    const H = 132;
-    const padL = 40;
-    const padR = 10;
-    const padT = 12;
-    const padB = 22;
+    const fsBox = isFullscreen ? this._getFsBox() : null;
+    const W = fsBox ? fsBox.W : 420;
+    const H = fsBox ? fsBox.H : 132;
+    const padL = isFullscreen ? 52 : 40;
+    const padR = isFullscreen ? 14 : 10;
+    const padT = isFullscreen ? 16 : 12;
+    const padB = isFullscreen ? 26 : 22;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
@@ -995,16 +1242,32 @@ class BM6ProPanel extends HTMLElement {
       `;
     }).join("");
 
+    const clipId = `hist-clip-${v.mac.replace(/:/g, "")}-${isFullscreen ? "fs" : "c"}`;
+    const xGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+    const yGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+    const gridHtml = [
+      ...yGridFracs.map((f) => {
+        const gy = (padT + plotH * f).toFixed(1);
+        return `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+      }),
+      ...xGridFracs.map((f) => {
+        const gx = (padL + plotW * f).toFixed(1);
+        return `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+      }),
+    ].join("");
     return `
-      <div class="chart-wrap" data-chart="history" data-mac="${esc(v.mac)}">
-        <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+      <div class="chart-wrap ${isFullscreen ? "fs-chart-wrap" : ""} ${zoom > 1 ? "live-drag-wrap" : ""}" data-chart="history" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
+        <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="${isFullscreen ? "xMidYMid meet" : "none"}">
+          <defs><clipPath id="${clipId}"><rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}"/></clipPath></defs>
           <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
-          <line x1="${padL}" y1="${yOf(yMid).toFixed(1)}" x2="${W - padR}" y2="${yOf(yMid).toFixed(1)}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
           <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
+          ${gridHtml}
           ${refLine(th.charge, "#fbc02d", "4,3")}
           ${refLine(th.asap, "#ef5350", "4,3")}
-          ${gapsHtml}
-          ${segmentsHtml}
+          <g clip-path="url(#${clipId})">
+            ${gapsHtml}
+            ${segmentsHtml}
+          </g>
           <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>
           <circle class="hover-dot" cx="0" cy="0" r="3.5" fill="var(--primary-color)" stroke="var(--card-background-color)" stroke-width="1.5" style="display:none"/>
           <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="axis-lbl">${yMax.toFixed(1)}V</text>
@@ -1181,10 +1444,19 @@ class BM6ProPanel extends HTMLElement {
               <span class="meta-txt">${esc(v.mac)}</span>
             </div>
           </div>
-          <button class="btn-sync" data-sync-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online ? "disabled" : ""}>
-            ${isSyncing ? esc(t.syncing) : esc(t.sync)}
-          </button>
+          <div class="veh-actions">
+            ${v.live_session?.active
+              ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>`
+              : `<button class="btn-sync btn-fh" data-live-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online || !v.live.in_box ? "disabled" : ""}>${esc(t.liveNowBtn)}</button>`}
+            <button class="btn-sync btn-fh" data-fh-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online || !v.live.in_box ? "disabled" : ""}>
+              ${esc(t.fullHistoryBtn)}
+            </button>
+            <button class="btn-sync" data-sync-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online ? "disabled" : ""}>
+              ${isSyncing ? esc(t.syncing) : esc(t.sync)}
+            </button>
+          </div>
         </div>
+        ${this._buildLiveSessionStripHtml(v, t)}
 
         <div class="adv-banner ${freshness.isStale ? "adv-stale" : ""}" style="background:${cStyle.bg}; border-color:${cStyle.border}; color:${cStyle.fg}">
           <span class="adv-dot" style="background:${cStyle.dot}"></span>
@@ -1223,9 +1495,10 @@ class BM6ProPanel extends HTMLElement {
             <span class="legend">
               <span class="leg-item"><i style="background:#fbc02d"></i>${thLabel(v.thresholds.charge)}</span>
               <span class="leg-item"><i style="background:#ef5350"></i>${thLabel(v.thresholds.asap)}</span>
+              <button class="live-chip" data-hist-fs="${esc(v.mac)}" title="${esc(t.liveFullscreenBtn)}">⛶</button>
             </span>
           </div>
-          ${this._buildHistorySvg(v, t)}
+          ${this._buildHistorySvg(v, t, false)}
         </div>
 
         <div class="block">
@@ -1262,12 +1535,14 @@ class BM6ProPanel extends HTMLElement {
       const vehicle = this._vehicles.find((x) => x.mac === mac);
       if (!vehicle) continue;
 
-      const padL = 40;
-      const padR = 10;
-      const padT = 12;
-      const padB = 22;
-      const W = 420;
-      const H = kind === "history" ? 132 : 122;
+      const isFs = wrap.getAttribute("data-fs") === "1";
+      const fsBox = isFs ? this._getFsBox() : null;
+      const padL = isFs ? (kind === "live" ? 54 : 52) : (kind === "live" ? 44 : 40);
+      const padR = isFs ? 14 : (kind === "live" ? 12 : 10);
+      const padT = isFs ? 16 : (kind === "live" ? 14 : 12);
+      const padB = isFs ? 26 : (kind === "live" ? 24 : 22);
+      const W = fsBox ? fsBox.W : 420;
+      const H = fsBox ? fsBox.H : (kind === "history" ? 132 : 122);
       const plotW = W - padL - padR;
       const plotH = H - padT - padB;
 
@@ -1336,7 +1611,7 @@ class BM6ProPanel extends HTMLElement {
           tip.textContent = `${fmtTooltipDate(best.t, tSpan, isRaw)} · ${best.mean.toFixed(2)}V${rangeTxt}`;
           tip.style.display = "block";
           tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
-        } else {
+        } else if (kind === "crank") {
           const crank = this._getSelectedCrank(vehicle);
           const samples = crank?.samples || [];
           if (samples.length < 2) return;
@@ -1357,6 +1632,33 @@ class BM6ProPanel extends HTMLElement {
           tip.textContent = `${idx * 10} ms · ${val.toFixed(2)} V`;
           tip.style.display = "block";
           tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
+        } else if (kind === "live") {
+          const { pts, yMin, yMax, tMin, tMax } = this._computeLiveChartData(vehicle);
+          if (pts.length < 2) return;
+          const tSpan = Math.max(1, tMax - tMin);
+          const targetT = tMin + normX * tSpan;
+          let best = pts[0];
+          let bestDist = Infinity;
+          for (const p of pts) {
+            const d = Math.abs(p.t - targetT);
+            if (d < bestDist) {
+              bestDist = d;
+              best = p;
+            }
+          }
+          const sx = padL + ((best.t - tMin) / tSpan) * plotW;
+          const sy = padT + (1 - (best.v - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
+          vLine.setAttribute("x1", sx.toFixed(1));
+          vLine.setAttribute("x2", sx.toFixed(1));
+          dot.setAttribute("cx", sx.toFixed(1));
+          dot.setAttribute("cy", sy.toFixed(1));
+          vLine.style.display = "";
+          dot.style.display = "";
+          const dt = new Date(best.t);
+          const hms = `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}:${String(dt.getSeconds()).padStart(2, "0")}`;
+          tip.textContent = `${hms} · ${best.v.toFixed(2)}V · ${best.temp}°C · ${best.soc}%`;
+          tip.style.display = "block";
+          tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
         }
       };
 
@@ -1368,12 +1670,70 @@ class BM6ProPanel extends HTMLElement {
 
       svg.addEventListener("mousemove", onMove);
       svg.addEventListener("mouseleave", onLeave);
+
+      if (kind === "live" || (kind === "history" && Number(this._histZoomByMac[mac] || 1) > 1)) {
+        const panMap = kind === "live" ? this._livePanMsByMac : this._histPanMsByMac;
+        const onDown = (ev) => {
+          const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
+          const rect = svg.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const dataInfo = kind === "live"
+            ? this._computeLiveChartData(vehicle)
+            : this._computeHistorySegmentsAndGaps(vehicle, this._historyByMac[mac] || { points: [] });
+          this._activeDrag = {
+            kind,
+            mac,
+            startX: clientX,
+            startPanMs: Number(panMap[mac] || 0),
+            pxWidth: rect.width * (plotW / W),
+            winMs: dataInfo.winMs,
+          };
+          if (kind === "live") this._isDraggingLive = true;
+          else this._isDraggingHist = true;
+
+          const onDragMove = (mv) => {
+            const d = this._activeDrag;
+            if (!d) return;
+            const curX = mv.touches ? mv.touches[0].clientX : mv.clientX;
+            const dxPx = curX - d.startX;
+            if (Math.abs(dxPx) < 3) return;
+            const targetMap = d.kind === "live" ? this._livePanMsByMac : this._histPanMsByMac;
+            targetMap[d.mac] = d.startPanMs - (dxPx / Math.max(1, d.pxWidth)) * d.winMs;
+            if (!this._dragRaf) {
+              this._dragRaf = requestAnimationFrame(() => {
+                this._dragRaf = 0;
+                this._render();
+              });
+            }
+          };
+          const onUp = () => {
+            window.removeEventListener("mousemove", onDragMove);
+            window.removeEventListener("touchmove", onDragMove);
+            window.removeEventListener("mouseup", onUp);
+            window.removeEventListener("touchend", onUp);
+            if (this._activeDrag) {
+              this._activeDrag = null;
+              this._isDraggingLive = false;
+              this._isDraggingHist = false;
+              this._render();
+            }
+          };
+          window.addEventListener("mousemove", onDragMove);
+          window.addEventListener("touchmove", onDragMove, { passive: true });
+          window.addEventListener("mouseup", onUp);
+          window.addEventListener("touchend", onUp);
+        };
+        svg.addEventListener("mousedown", onDown);
+        svg.addEventListener("touchstart", onDown, { passive: true });
+      }
     }
   }
 
   _buildRangeBarHtml(t) {
     const items = [
       { key: "1h", label: "1h" },
+      { key: "2h", label: "2h" },
+      { key: "6h", label: "6h" },
       { key: "12h", label: "12h" },
       { key: "24h", label: "24h" },
       { key: "7d", label: "7d" },
@@ -1416,6 +1776,330 @@ class BM6ProPanel extends HTMLElement {
           }).join("")}
         </div>
         ${customPanelHtml}
+      </div>
+    `;
+  }
+
+  _computeLiveChartData(v) {
+    const ls = v.live_session || {};
+    const allPts = ls.recent_samples || [];
+    const winKey = this._liveWinByMac[v.mac] || "5m";
+    const scaleKey = this._liveScaleByMac[v.mac] || "auto";
+    let panMs = Number(this._livePanMsByMac[v.mac] || 0);
+    if (allPts.length < 2) {
+      return { pts: allPts, winKey, scaleKey, panMs: 0, winMs: 300_000, yMin: 11.5, yMax: 15.0, tMin: 0, tMax: 1 };
+    }
+    const firstT = allPts[0].t;
+    const lastT = allPts[allPts.length - 1].t;
+    const totalSpan = Math.max(1, lastT - firstT);
+    const winMs = winKey === "1m" ? 60_000 : (winKey === "5m" ? 300_000 : (winKey === "15m" ? 900_000 : totalSpan));
+    let pts = allPts;
+    let tMin = firstT;
+    let tMax = lastT;
+    if (winKey !== "all" && totalSpan > winMs) {
+      const minPan = -(totalSpan - winMs);
+      panMs = clamp(panMs, minPan, 0);
+      this._livePanMsByMac[v.mac] = panMs;
+      tMax = lastT + panMs;
+      tMin = tMax - winMs;
+      const filtered = allPts.filter((p) => p.t >= tMin && p.t <= tMax);
+      if (filtered.length >= 2) {
+        pts = filtered;
+      }
+    } else {
+      panMs = 0;
+      this._livePanMsByMac[v.mac] = 0;
+    }
+    const vals = pts.map((p) => p.v);
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    const mid = (lo + hi) / 2;
+    let yMin = lo - 0.03;
+    let yMax = hi + 0.03;
+    if (scaleKey === "0.1") {
+      yMin = mid - 0.1;
+      yMax = mid + 0.1;
+    } else if (scaleKey === "0.5") {
+      yMin = mid - 0.5;
+      yMax = mid + 0.5;
+    } else if (scaleKey === "full") {
+      yMin = 11.5;
+      yMax = 15.0;
+    } else if (yMax - yMin < 0.06) {
+      yMin = mid - 0.03;
+      yMax = mid + 0.03;
+    }
+    return { pts, winKey, scaleKey, panMs, winMs, yMin, yMax, tMin, tMax };
+  }
+
+  _buildLiveSvgHtml(v, t, isFullscreen = false) {
+    const ls = v.live_session || {};
+    const { pts, winKey, panMs, yMin, yMax, tMin, tMax } = this._computeLiveChartData(v);
+    const fsBox = isFullscreen ? this._getFsBox() : null;
+    const W = fsBox ? fsBox.W : 420;
+    const H = fsBox ? fsBox.H : 122;
+    const padL = isFullscreen ? 54 : 44;
+    const padR = isFullscreen ? 14 : 12;
+    const padT = isFullscreen ? 16 : 14;
+    const padB = isFullscreen ? 26 : 24;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const yMid = (yMin + yMax) / 2;
+    const tSpan = Math.max(1, tMax - tMin);
+
+    let chartHtml = `<div class="empty-chart">${esc(t.liveSamples)}: ${esc(ls.samples_count || 0)}</div>`;
+    if (pts.length >= 2) {
+      const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
+      const yOf = (val) => padT + (1 - (val - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
+      const poly = pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(" ");
+      const fmtHms = (ms) => {
+        const d = new Date(ms);
+        return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+      };
+      const xGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+      const yGridFracs = isFullscreen ? [0.25, 0.5, 0.75] : [0.5];
+      const gridHtml = [
+        ...yGridFracs.map((f) => {
+          const gy = (padT + plotH * f).toFixed(1);
+          return `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+        }),
+        ...xGridFracs.map((f) => {
+          const gx = (padL + plotW * f).toFixed(1);
+          return `<line x1="${gx}" y1="${padT}" x2="${gx}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="2,3" opacity="0.45"/>`;
+        }),
+      ].join("");
+      chartHtml = `
+        <div class="chart-wrap live-drag-wrap ${isFullscreen ? "fs-chart-wrap" : ""}" data-chart="live" data-mac="${esc(v.mac)}" data-fs="${isFullscreen ? "1" : "0"}">
+          <svg class="trend-svg ${isFullscreen ? "live-fs-svg" : ""}" viewBox="0 0 ${W} ${H}" preserveAspectRatio="${isFullscreen ? "xMidYMid meet" : "none"}">
+            <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
+            <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
+            ${gridHtml}
+            <polyline points="${poly}" fill="none" stroke="#03a9f4" stroke-width="2" stroke-linejoin="round"/>
+            <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>
+            <circle class="hover-dot" cx="0" cy="0" r="3.5" fill="#03a9f4" stroke="var(--card-background-color)" stroke-width="1.5" style="display:none"/>
+            <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" class="axis-lbl">${yMax.toFixed(2)}V</text>
+            <text x="${padL - 6}" y="${(padT + plotH / 2 + 3).toFixed(1)}" text-anchor="end" class="axis-lbl">${yMid.toFixed(2)}V</text>
+            <text x="${padL - 6}" y="${H - padB + 3}" text-anchor="end" class="axis-lbl">${yMin.toFixed(2)}V</text>
+            <text x="${padL}" y="${H - 6}" text-anchor="start" class="axis-lbl">${fmtHms(tMin)}</text>
+            <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" class="axis-lbl">${fmtHms((tMin + tMax) / 2)}</text>
+            <text x="${W - padR}" y="${H - 6}" text-anchor="end" class="axis-lbl">${fmtHms(tMax)}</text>
+          </svg>
+          <div class="tooltip" style="display:none"></div>
+        </div>
+      `;
+    }
+    const winBtns = [["1m", "1m"], ["5m", "5m"], ["15m", "15m"], ["all", t.rangeAll]];
+    const controlsHtml = `
+      <div class="live-controls">
+        <div class="live-ctrl-grp">
+          ${winBtns.map(([k, lbl]) => `<button class="live-chip ${winKey === k ? "active" : ""}" data-live-win="${k}" data-mac="${esc(v.mac)}">${esc(lbl)}</button>`).join("")}
+          ${panMs < 0 ? `<button class="live-chip active" data-live-follow="${esc(v.mac)}">${esc(t.liveFollowBtn)}</button>` : ""}
+        </div>
+      </div>
+    `;
+    return { chartHtml, controlsHtml };
+  }
+
+  _buildLiveSessionStripHtml(v, t) {
+    const ls = v.live_session;
+    if (!ls || (!ls.active && !(ls.samples_count > 0 && ls.csv_filename))) return "";
+    const { chartHtml, controlsHtml } = this._buildLiveSvgHtml(v, t, false);
+    const latestTxt = ls.latest
+      ? `${fmtNum(ls.latest.voltage, 2)}V · ${ls.latest.temperature}°C · ${ls.latest.soc}%`
+      : "—";
+    const remS = ls.active && ls.ends_at
+      ? Math.max(0, Math.floor((new Date(ls.ends_at).getTime() - Date.now()) / 1000))
+      : 0;
+    return `
+      <div class="live-strip">
+        <div class="live-strip-head">
+          <div class="live-strip-info">
+            <strong>${ls.active ? `● ${esc(t.liveNowBtn)} (${fmtCountdown(remS)})` : esc(t.liveNowBtn)}</strong>
+            <span>${esc(latestTxt)} · ${esc(t.liveSamples)}: ${esc(ls.samples_count)}</span>
+          </div>
+          <div class="live-strip-btns">
+            <button class="btn-sync btn-fh" data-live-fs="${esc(v.mac)}" title="${esc(t.liveFullscreenBtn)}">⛶</button>
+            ${ls.active ? `<button class="btn-sync btn-fh" data-live-ext="5" data-mac="${esc(v.mac)}">+5m</button>` : ""}
+            ${ls.active ? `<button class="btn-sync btn-fh" data-live-ext="15" data-mac="${esc(v.mac)}">+15m</button>` : ""}
+            ${ls.csv_filename ? `<button class="btn-sync btn-fh" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
+            ${ls.active ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
+          </div>
+        </div>
+        ${controlsHtml}
+        ${chartHtml}
+      </div>
+    `;
+  }
+
+  _buildLiveFullscreenModalHtml(t) {
+    if (!this._liveFullscreenMac) return "";
+    const v = this._vehicles.find((x) => x.mac === this._liveFullscreenMac);
+    if (!v || !v.live_session) return "";
+    const ls = v.live_session;
+    const { chartHtml, controlsHtml } = this._buildLiveSvgHtml(v, t, true);
+    const latestTxt = ls.latest
+      ? `${fmtNum(ls.latest.voltage, 2)}V · ${ls.latest.temperature}°C · ${ls.latest.soc}%`
+      : "—";
+    const remS = ls.active && ls.ends_at
+      ? Math.max(0, Math.floor((new Date(ls.ends_at).getTime() - Date.now()) / 1000))
+      : 0;
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal live-fs-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(v.vehicle_name)} — ${ls.active ? `● ${esc(t.liveNowBtn)} (${fmtCountdown(remS)})` : esc(t.liveNowBtn)}</div>
+              <div class="fh-sub">${esc(latestTxt)} · ${esc(t.liveSamples)}: ${esc(ls.samples_count)} · ${esc(t.liveDragHint)}</div>
+            </div>
+            <button class="fh-btn-sec" id="live-fs-close">✕</button>
+          </div>
+          ${controlsHtml}
+          ${chartHtml}
+          <div class="fh-actions">
+            ${ls.active ? `<button class="fh-btn-sec" data-live-ext="5" data-mac="${esc(v.mac)}">+5m</button>` : ""}
+            ${ls.active ? `<button class="fh-btn-sec" data-live-ext="15" data-mac="${esc(v.mac)}">+15m</button>` : ""}
+            ${ls.csv_filename ? `<button class="fh-btn-sec" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
+            ${ls.active ? `<button class="fh-btn-warn" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _buildLiveModalHtml(t) {
+    const m = this._liveModal;
+    if (!m) return "";
+    const opts = [
+      [5, "5 min"], [10, "10 min"], [15, "15 min"], [30, "30 min"],
+      [60, "1h"], [120, "2h"], [360, "6h"], [720, "12h"], [1440, "24h"],
+    ];
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(t.liveTitle)}</div>
+              <div class="fh-sub">${esc(m.vehicleName)} (${esc(m.mac)})</div>
+            </div>
+            <button class="fh-btn-sec" id="live-modal-close">✕</button>
+          </div>
+          <div class="fh-sub">${esc(t.liveDuration)}</div>
+          <div class="live-dur-grid">
+            ${opts.map(([val, lbl]) => `
+              <button class="range-btn ${m.durationMin === val ? "active" : ""}" data-live-dur="${val}">${esc(lbl)}</button>
+            `).join("")}
+          </div>
+          <div class="fh-sub">${esc(t.liveWarning)}</div>
+          <div class="fh-actions">
+            <button class="fh-btn-sec" id="live-modal-cancel">${esc(t.fhDiscard)}</button>
+            <button class="fh-btn-primary" id="live-modal-start">${esc(t.liveStart)}</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _buildHistFullscreenModalHtml(t) {
+    if (!this._histFullscreenMac) return "";
+    const v = this._vehicles.find((x) => x.mac === this._histFullscreenMac);
+    if (!v) return "";
+    const zoom = Number(this._histZoomByMac[v.mac] || 1);
+    const panMs = Number(this._histPanMsByMac[v.mac] || 0);
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal live-fs-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(v.vehicle_name)} — ${esc(t.trendTitle)} (${esc(this._activeRangeLabel(t))})</div>
+              <div class="fh-sub">${zoom > 1 ? esc(t.liveDragHint) : `${thLabel(v.thresholds.charge)} / ${thLabel(v.thresholds.asap)}`}</div>
+            </div>
+            <button class="fh-btn-sec" id="hist-fs-close">✕</button>
+          </div>
+          <div class="live-controls">
+            <div class="live-ctrl-grp">
+              ${[1, 2, 4].map((z) => `<button class="live-chip ${zoom === z ? "active" : ""}" data-hist-zoom="${z}" data-mac="${esc(v.mac)}">${z === 1 ? esc(t.rangeAll) : `${z}x`}</button>`).join("")}
+              ${panMs < 0 ? `<button class="live-chip active" data-hist-follow="${esc(v.mac)}">${esc(t.liveFollowBtn)}</button>` : ""}
+            </div>
+            <span class="legend">
+              <span class="leg-item"><i style="background:#fbc02d"></i>${thLabel(v.thresholds.charge)}</span>
+              <span class="leg-item"><i style="background:#ef5350"></i>${thLabel(v.thresholds.asap)}</span>
+            </span>
+          </div>
+          ${this._buildHistorySvg(v, t, true)}
+        </div>
+      </div>
+    `;
+  }
+
+  _buildFullHistoryModalHtml(t) {
+    const m = this._fhModal;
+    if (!m) return "";
+    let body = "";
+    if (m.phase === "loading") {
+      body = `<div class="fh-sub">${esc(t.fhDownloading)}</div>`;
+    } else if (m.phase === "applying") {
+      body = `<div class="fh-sub">${esc(t.fhApplying)}</div>`;
+    } else if (m.phase === "error") {
+      body = `
+        <div class="custom-err">${esc(m.error)}</div>
+        <div class="fh-actions">
+          <button class="fh-btn-sec" data-fh-apply="discard">${esc(t.fhClose)}</button>
+        </div>
+      `;
+    } else if (m.phase === "report" && m.report) {
+      const r = m.report;
+      const stats = r.history_stats || {};
+      const diffs = r.diffs || [];
+      const diffTableHtml = diffs.length > 0
+        ? `
+          <div class="fh-sub" style="font-weight:600">${esc(t.fhDiffListTitle)}</div>
+          <table class="fh-table">
+            <thead><tr><th>${esc(t.fhDiffColHour)}</th><th>${esc(t.fhDiffColBm6)}</th><th>${esc(t.fhDiffColHa)}</th><th>${esc(t.fhDiffColDelta)}</th></tr></thead>
+            <tbody>
+              ${diffs.slice(0, 10).map((d) => `
+                <tr>
+                  <td>${esc(fmtFullDate(d.hour))}</td>
+                  <td>${fmtNum(d.bm6_mean, 2)}V</td>
+                  <td>${fmtNum(d.ha_mean, 2)}V</td>
+                  <td>${d.delta > 0 ? "+" : ""}${fmtNum(d.delta, 3)}V</td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        `
+        : "";
+      body = `
+        <div class="fh-sub">${esc(t.fhSamples)}: <strong>${esc(stats.parsed_samples ?? 0)}</strong> · ${esc(t.fhCoverage)}: ${esc(fmtFullDate(r.oldest_timestamp))} → ${esc(fmtFullDate(r.newest_timestamp))}</div>
+        <div class="fh-stats">
+          <div class="fh-stat"><span>${esc(t.fhMissing)}</span><strong>${esc(r.missing_hours)}h</strong></div>
+          <div class="fh-stat"><span>${esc(t.fhMatching)}</span><strong>${esc(r.matching_hours)}h</strong></div>
+          <div class="fh-stat"><span>${esc(t.fhDiffering)}</span><strong>${esc(r.differing_hours)}h</strong></div>
+        </div>
+        ${diffTableHtml}
+        <label class="fh-sub" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+          <input type="checkbox" id="fh-save-raw" ${m.saveRaw ? "checked" : ""}/>
+          ${esc(t.fhSaveRaw)}
+        </label>
+        <div class="fh-sub">${esc(t.fhNoteRecorder)}</div>
+        <div class="fh-actions">
+          <button class="fh-btn-sec" data-fh-apply="discard">${esc(t.fhDiscard)}</button>
+          <button class="fh-btn-primary" data-fh-apply="merge" ${r.missing_hours === 0 ? "disabled" : ""}>${esc(t.fhMerge)} (${esc(r.missing_hours)}h)</button>
+          <button class="fh-btn-warn" data-fh-apply="overwrite" ${r.completed_hours === 0 ? "disabled" : ""}>${esc(t.fhOverwrite)}</button>
+        </div>
+      `;
+    }
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(t.fhTitle)}</div>
+              <div class="fh-sub">${esc(m.vehicleName)} (${esc(m.mac)})</div>
+            </div>
+            ${m.phase !== "loading" && m.phase !== "applying" ? `<button class="fh-btn-sec" data-fh-apply="discard">✕</button>` : ""}
+          </div>
+          ${body}
+        </div>
       </div>
     `;
   }
@@ -1671,6 +2355,203 @@ class BM6ProPanel extends HTMLElement {
           justify-content: space-between;
           gap: 10px;
         }
+        .veh-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-shrink: 0;
+        }
+        .btn-fh {
+          background: transparent;
+          color: var(--primary-text-color);
+          border-color: var(--divider-color, rgba(0,0,0,0.22));
+        }
+        .btn-sync.btn-live-stop {
+          background: #d32f2f;
+          border-color: #d32f2f;
+          color: #ffffff;
+        }
+        .live-strip {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px;
+          border-radius: 9px;
+          border: 1px solid rgba(3, 169, 244, 0.35);
+          background: rgba(3, 169, 244, 0.08);
+        }
+        .live-strip-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .live-controls {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .live-ctrl-grp {
+          display: flex;
+          gap: 4px;
+          flex-wrap: wrap;
+        }
+        .live-chip {
+          border: 1px solid var(--divider-color, rgba(0,0,0,0.2));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color);
+          border-radius: 6px;
+          padding: 2px 7px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .live-chip.active {
+          background: var(--primary-color, #03a9f4);
+          border-color: var(--primary-color, #03a9f4);
+          color: #ffffff;
+        }
+        .live-strip-info {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          font-size: 11.5px;
+        }
+        .live-strip-btns {
+          display: flex;
+          gap: 6px;
+        }
+        .live-dur-grid {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+        .fh-modal.live-fs-modal {
+          width: 96vw;
+          max-width: 1800px;
+          height: 92vh;
+          max-height: 92vh;
+          display: flex;
+          flex-direction: column;
+        }
+        .chart-wrap.fs-chart-wrap {
+          flex: 1 1 auto;
+          min-height: 260px;
+          display: flex;
+          flex-direction: column;
+        }
+        .trend-svg.live-fs-svg {
+          flex: 1 1 auto;
+          width: 100%;
+          height: 100%;
+          min-height: 260px;
+        }
+        .live-drag-wrap svg {
+          cursor: grab;
+          touch-action: pan-y;
+        }
+        .live-drag-wrap svg:active {
+          cursor: grabbing;
+        }
+        .fh-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 50;
+          background: rgba(0,0,0,0.52);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 16px;
+        }
+        .fh-modal {
+          width: min(560px, 100%);
+          max-height: 90vh;
+          overflow-y: auto;
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color, #212121);
+          border-radius: 14px;
+          border: 1px solid var(--divider-color, rgba(0,0,0,0.16));
+          padding: 18px;
+          box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .fh-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .fh-title { font-size: 16px; font-weight: 600; }
+        .fh-sub { font-size: 12px; color: var(--secondary-text-color); }
+        .fh-stats {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr));
+          gap: 8px;
+        }
+        .fh-stat {
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: var(--secondary-background-color, rgba(128,128,128,0.08));
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+        .fh-stat span { font-size: 11px; color: var(--secondary-text-color); }
+        .fh-stat strong { font-size: 16px; }
+        .fh-table {
+          width: 100%;
+          border-collapse: collapse;
+          font-size: 11.5px;
+        }
+        .fh-table th, .fh-table td {
+          text-align: left;
+          padding: 5px 6px;
+          border-bottom: 1px solid var(--divider-color, rgba(0,0,0,0.08));
+        }
+        .fh-table th { color: var(--secondary-text-color); font-weight: 600; }
+        .fh-actions {
+          display: flex;
+          flex-wrap: wrap;
+          justify-content: flex-end;
+          gap: 8px;
+          margin-top: 4px;
+        }
+        .fh-btn-primary {
+          background: var(--primary-color, #03a9f4);
+          color: #ffffff;
+          border: none;
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .fh-btn-warn {
+          background: #d32f2f;
+          color: #ffffff;
+          border: none;
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .fh-btn-sec {
+          background: transparent;
+          color: var(--primary-text-color);
+          border: 1px solid var(--divider-color, rgba(0,0,0,0.22));
+          border-radius: 8px;
+          padding: 8px 12px;
+          font-size: 12.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .fh-btn-primary:disabled, .fh-btn-warn:disabled { opacity: 0.45; cursor: not-allowed; }
         .veh-title-col { min-width: 0; }
         .veh-title-row {
           display: flex;
@@ -1955,6 +2836,10 @@ class BM6ProPanel extends HTMLElement {
       <main class="content">
         ${mainContent}
       </main>
+      ${this._buildFullHistoryModalHtml(t)}
+      ${this._buildLiveModalHtml(t)}
+      ${this._buildLiveFullscreenModalHtml(t)}
+      ${this._buildHistFullscreenModalHtml(t)}
     `;
 
     const menuBtn = this.shadowRoot.querySelector("ha-menu-button");
@@ -1983,6 +2868,94 @@ class BM6ProPanel extends HTMLElement {
     for (const btn of this.shadowRoot.querySelectorAll("[data-sync-mac]")) {
       btn.addEventListener("click", () => this._syncVehicle(btn.getAttribute("data-sync-mac")));
     }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-fh-mac]")) {
+      btn.addEventListener("click", () => this._openFullHistory(btn.getAttribute("data-fh-mac")));
+    }
+    this.shadowRoot.getElementById("fh-save-raw")?.addEventListener("change", (ev) => {
+      if (this._fhModal) this._fhModal.saveRaw = Boolean(ev.target.checked);
+    });
+    for (const btn of this.shadowRoot.querySelectorAll("[data-fh-apply]")) {
+      btn.addEventListener("click", () => this._applyFullHistory(btn.getAttribute("data-fh-apply")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-mac]")) {
+      btn.addEventListener("click", () => this._openLiveModal(btn.getAttribute("data-live-mac")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-stop]")) {
+      btn.addEventListener("click", () => this._stopLiveSession(btn.getAttribute("data-live-stop")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-ext]")) {
+      btn.addEventListener("click", () => this._extendLiveSession(btn.getAttribute("data-mac"), btn.getAttribute("data-live-ext")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-csv]")) {
+      btn.addEventListener("click", () => this._downloadLiveCsv(btn.getAttribute("data-live-csv")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-dur]")) {
+      btn.addEventListener("click", () => {
+        if (this._liveModal) {
+          this._liveModal.durationMin = Number(btn.getAttribute("data-live-dur")) || 15;
+          this._render();
+        }
+      });
+    }
+    this.shadowRoot.getElementById("live-modal-close")?.addEventListener("click", () => { this._liveModal = null; this._render(); });
+    this.shadowRoot.getElementById("live-modal-cancel")?.addEventListener("click", () => { this._liveModal = null; this._render(); });
+    this.shadowRoot.getElementById("live-modal-start")?.addEventListener("click", () => this._startLiveSession());
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-win]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-mac");
+        this._liveWinByMac[mac] = btn.getAttribute("data-live-win");
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-scale]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-mac");
+        this._liveScaleByMac[mac] = btn.getAttribute("data-live-scale");
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-fs]")) {
+      btn.addEventListener("click", () => {
+        this._liveFullscreenMac = btn.getAttribute("data-live-fs");
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-follow]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-live-follow");
+        this._livePanMsByMac[mac] = 0;
+        this._render();
+      });
+    }
+    this.shadowRoot.getElementById("live-fs-close")?.addEventListener("click", () => {
+      this._liveFullscreenMac = null;
+      this._render();
+    });
+    for (const btn of this.shadowRoot.querySelectorAll("[data-hist-fs]")) {
+      btn.addEventListener("click", () => {
+        this._histFullscreenMac = btn.getAttribute("data-hist-fs");
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-hist-zoom]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-mac");
+        this._histZoomByMac[mac] = Number(btn.getAttribute("data-hist-zoom")) || 1;
+        if (this._histZoomByMac[mac] === 1) this._histPanMsByMac[mac] = 0;
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-hist-follow]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-hist-follow");
+        this._histPanMsByMac[mac] = 0;
+        this._render();
+      });
+    }
+    this.shadowRoot.getElementById("hist-fs-close")?.addEventListener("click", () => {
+      this._histFullscreenMac = null;
+      this._render();
+    });
     for (const sel of this.shadowRoot.querySelectorAll(".crank-select")) {
       sel.addEventListener("change", (ev) => {
         const mac = sel.getAttribute("data-mac");
