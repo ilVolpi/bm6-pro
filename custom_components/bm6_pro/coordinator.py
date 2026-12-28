@@ -936,6 +936,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.suspected_stuck_proxy_slot = False
         self._last_connect_error_mono = None
         self._last_connect_error_msg = None
+        self.last_connect_error = None
         self._fast_resting_samples.clear()
         self._slow_resting_samples.clear()
         self.is_active_discharging = False
@@ -999,6 +1000,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.suspected_stuck_proxy_slot = False
         self._last_connect_error_mono = None
         self._last_connect_error_msg = None
+        self.last_connect_error = None
 
         was_offline = not self.scanner_online
         self.scanner_online = True
@@ -1059,6 +1061,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 self.suspected_stuck_proxy_slot = False
                 self._last_connect_error_mono = None
                 self._last_connect_error_msg = None
+                self.last_connect_error = None
                 if not self.is_in_box and delta_mono < self.away_timeout:
                     self._mark_returned(now, trigger_refresh=True)
                     return
@@ -2079,3 +2082,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if self._unsub_stop:
             self._unsub_stop()
             self._unsub_stop = None
+        if (
+            self._active_manual_sync_task is not None
+            and not self._active_manual_sync_task.done()
+        ):
+            self._active_manual_sync_task.cancel()

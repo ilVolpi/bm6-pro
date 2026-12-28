@@ -214,17 +214,18 @@ class BM6Telemetry:
     raw_history_hex: str | None = None
 
 
+_BM6_AES_CIPHER = Cipher(algorithms.AES(BM6_AES_KEY), modes.ECB())
+
+
 def _encrypt_block(plain: bytes) -> bytes:
-    cipher = Cipher(algorithms.AES(BM6_AES_KEY), modes.ECB())
-    encryptor = cipher.encryptor()
+    encryptor = _BM6_AES_CIPHER.encryptor()
     return encryptor.update(plain) + encryptor.finalize()
 
 
 def _decrypt_blocks(raw: bytearray | bytes) -> bytes:
     if len(raw) == 0 or len(raw) % 16 != 0:
         return bytes(raw)
-    cipher = Cipher(algorithms.AES(BM6_AES_KEY), modes.ECB())
-    decryptor = cipher.decryptor()
+    decryptor = _BM6_AES_CIPHER.decryptor()
     return decryptor.update(bytes(raw)) + decryptor.finalize()
 
 
@@ -393,11 +394,18 @@ def _parse_history_hex(
     usable_len = (len(payload) // 8) * 8
     raw_payload_bytes = len(payload) // 2
 
-    # Detect erased flash boundary (4+ consecutive 0xFFFFFFFF words) & ring-buffer wrap-around
+    # Detect erased flash boundary (4+ consecutive 0xFFFFFFFF words, 4-byte word aligned) & ring-buffer wrap-around
     first_ff_record: int | None = None
-    ff_run_pos = payload.find("ffffffff" * 4)
-    if ff_run_pos != -1 and ff_run_pos % 8 == 0:
-        first_ff_record = ff_run_pos // 8
+    ff_marker = "ffffffff" * 4
+    ff_search_pos = 0
+    while True:
+        ff_run_pos = payload.find(ff_marker, ff_search_pos)
+        if ff_run_pos == -1:
+            break
+        if ff_run_pos % 8 == 0:
+            first_ff_record = ff_run_pos // 8
+            break
+        ff_search_pos = ff_run_pos + 1
 
     parse_limit_len = usable_len
     if (
