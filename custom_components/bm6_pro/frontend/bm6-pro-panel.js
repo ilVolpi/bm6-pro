@@ -396,6 +396,8 @@ class BM6ProPanel extends HTMLElement {
     this._syncingAll = false;
     this._fhModal = null;
     this._liveModal = null;
+    this._liveScaleByMac = {};
+    this._liveWinByMac = {};
     this._range = "24h";
     this._customOpen = false;
     this._customRelVal = 30;
@@ -1459,7 +1461,7 @@ class BM6ProPanel extends HTMLElement {
       const vehicle = this._vehicles.find((x) => x.mac === mac);
       if (!vehicle) continue;
 
-      const padL = 40;
+      const padL = kind === "live" ? 44 : 40;
       const padR = 10;
       const padT = 12;
       const padB = 22;
@@ -1554,6 +1556,33 @@ class BM6ProPanel extends HTMLElement {
           tip.textContent = `${idx * 10} ms · ${val.toFixed(2)} V`;
           tip.style.display = "block";
           tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
+        } else if (kind === "live") {
+          const { pts, yMin, yMax, tMin, tMax } = this._computeLiveChartData(vehicle);
+          if (pts.length < 2) return;
+          const tSpan = Math.max(1, tMax - tMin);
+          const targetT = tMin + normX * tSpan;
+          let best = pts[0];
+          let bestDist = Infinity;
+          for (const p of pts) {
+            const d = Math.abs(p.t - targetT);
+            if (d < bestDist) {
+              bestDist = d;
+              best = p;
+            }
+          }
+          const sx = padL + ((best.t - tMin) / tSpan) * plotW;
+          const sy = padT + (1 - (best.v - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
+          vLine.setAttribute("x1", sx.toFixed(1));
+          vLine.setAttribute("x2", sx.toFixed(1));
+          dot.setAttribute("cx", sx.toFixed(1));
+          dot.setAttribute("cy", sy.toFixed(1));
+          vLine.style.display = "";
+          dot.style.display = "";
+          const dt = new Date(best.t);
+          const hms = `${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}:${String(dt.getSeconds()).padStart(2, "0")}`;
+          tip.textContent = `${hms} · ${best.v.toFixed(2)}V · ${best.temp}°C · ${best.soc}%`;
+          tip.style.display = "block";
+          tip.style.left = `${clamp((sx / W) * 100, 18, 82)}%`;
         }
       };
 
@@ -1617,40 +1646,125 @@ class BM6ProPanel extends HTMLElement {
     `;
   }
 
+  _computeLiveChartData(v) {
+    const ls = v.live_session || {};
+    const allPts = ls.recent_samples || [];
+    const winKey = this._liveWinByMac[v.mac] || "5m";
+    const scaleKey = this._liveScaleByMac[v.mac] || "auto";
+    let pts = allPts;
+    if (allPts.length > 0 && winKey !== "all") {
+      const winMs = winKey === "1m" ? 60_000 : (winKey === "5m" ? 300_000 : 900_000);
+      const cutoff = allPts[allPts.length - 1].t - winMs;
+      const filtered = allPts.filter((p) => p.t >= cutoff);
+      if (filtered.length >= 2) pts = filtered;
+    }
+    if (pts.length < 2) {
+      return { pts, winKey, scaleKey, yMin: 11.5, yMax: 15.0, tMin: 0, tMax: 1 };
+    }
+    const vals = pts.map((p) => p.v);
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    const mid = (lo + hi) / 2;
+    let yMin = lo - 0.03;
+    let yMax = hi + 0.03;
+    if (scaleKey === "0.1") {
+      yMin = mid - 0.1;
+      yMax = mid + 0.1;
+    } else if (scaleKey === "0.5") {
+      yMin = mid - 0.5;
+      yMax = mid + 0.5;
+    } else if (scaleKey === "full") {
+      yMin = 11.5;
+      yMax = 15.0;
+    } else if (yMax - yMin < 0.06) {
+      yMin = mid - 0.03;
+      yMax = mid + 0.03;
+    }
+    return {
+      pts,
+      winKey,
+      scaleKey,
+      yMin,
+      yMax,
+      tMin: pts[0].t,
+      tMax: pts[pts.length - 1].t,
+    };
+  }
+
   _buildLiveSessionStripHtml(v, t) {
     const ls = v.live_session;
     if (!ls || (!ls.active && !(ls.samples_count > 0 && ls.csv_filename))) return "";
-    const pts = ls.recent_samples || [];
-    let sparkHtml = "";
+    const { pts, winKey, scaleKey, yMin, yMax, tMin, tMax } = this._computeLiveChartData(v);
+    const W = 420;
+    const H = 122;
+    const padL = 44;
+    const padR = 10;
+    const padT = 12;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const yMid = (yMin + yMax) / 2;
+    const tSpan = Math.max(1, tMax - tMin);
+
+    let chartHtml = `<div class="empty-chart">${esc(t.liveSamples)}: ${esc(ls.samples_count)}</div>`;
     if (pts.length >= 2) {
-      const vals = pts.map((p) => p.v);
-      const lo = Math.min(...vals) - 0.05;
-      const hi = Math.max(...vals) + 0.05;
-      const span = Math.max(0.1, hi - lo);
-      const poly = pts.map((p, i) => {
-        const x = (i / (pts.length - 1)) * 180;
-        const y = 26 - ((p.v - lo) / span) * 22;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      }).join(" ");
-      sparkHtml = `<svg width="180" height="28" viewBox="0 0 180 28" style="flex-shrink:0"><polyline points="${poly}" fill="none" stroke="#03a9f4" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
+      const xOf = (ts) => padL + ((ts - tMin) / tSpan) * plotW;
+      const yOf = (val) => padT + (1 - (val - yMin) / Math.max(0.01, yMax - yMin)) * plotH;
+      const poly = pts.map((p) => `${xOf(p.t).toFixed(1)},${yOf(p.v).toFixed(1)}`).join(" ");
+      const fmtHms = (ms) => {
+        const d = new Date(ms);
+        return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+      };
+      chartHtml = `
+        <div class="chart-wrap" data-chart="live" data-mac="${esc(v.mac)}">
+          <svg class="trend-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+            <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--divider-color)" stroke-width="0.7" opacity="0.5"/>
+            <line x1="${padL}" y1="${(padT + plotH / 2).toFixed(1)}" x2="${W - padR}" y2="${(padT + plotH / 2).toFixed(1)}" stroke="var(--divider-color)" stroke-width="0.7" stroke-dasharray="3,3" opacity="0.5"/>
+            <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="var(--divider-color)" stroke-width="0.9"/>
+            <polyline points="${poly}" fill="none" stroke="#03a9f4" stroke-width="2" stroke-linejoin="round"/>
+            <line class="hover-line" x1="0" y1="${padT}" x2="0" y2="${H - padB}" stroke="var(--secondary-text-color)" stroke-width="1" stroke-dasharray="2,2" style="display:none"/>
+            <circle class="hover-dot" cx="0" cy="0" r="3.5" fill="#03a9f4" stroke="var(--card-background-color)" stroke-width="1.5" style="display:none"/>
+            <text x="${padL - 5}" y="${padT + 4}" text-anchor="end" class="axis-lbl">${yMax.toFixed(2)}V</text>
+            <text x="${padL - 5}" y="${(padT + plotH / 2 + 3).toFixed(1)}" text-anchor="end" class="axis-lbl">${yMid.toFixed(2)}V</text>
+            <text x="${padL - 5}" y="${H - padB + 3}" text-anchor="end" class="axis-lbl">${yMin.toFixed(2)}V</text>
+            <text x="${padL}" y="${H - 5}" text-anchor="start" class="axis-lbl">${fmtHms(tMin)}</text>
+            <text x="${(padL + plotW / 2).toFixed(1)}" y="${H - 5}" text-anchor="middle" class="axis-lbl">${fmtHms((tMin + tMax) / 2)}</text>
+            <text x="${W - padR}" y="${H - 5}" text-anchor="end" class="axis-lbl">${fmtHms(tMax)}</text>
+          </svg>
+          <div class="tooltip" style="display:none"></div>
+        </div>
+      `;
     }
+
     const latestTxt = ls.latest
       ? `${fmtNum(ls.latest.voltage, 2)}V · ${ls.latest.temperature}°C · ${ls.latest.soc}%`
       : "—";
     const remS = ls.active && ls.ends_at
       ? Math.max(0, Math.floor((new Date(ls.ends_at).getTime() - Date.now()) / 1000))
       : 0;
+    const scaleBtns = [["auto", "Auto"], ["0.1", "±0.1V"], ["0.5", "±0.5V"], ["full", "11.5–15V"]];
+    const winBtns = [["1m", "1m"], ["5m", "5m"], ["15m", "15m"], ["all", t.rangeAll]];
     return `
       <div class="live-strip">
-        <div class="live-strip-info">
-          <strong>${ls.active ? `● ${esc(t.liveNowBtn)} (${fmtCountdown(remS)})` : esc(t.liveNowBtn)}</strong>
-          <span>${esc(latestTxt)} · ${esc(t.liveSamples)}: ${esc(ls.samples_count)}</span>
+        <div class="live-strip-head">
+          <div class="live-strip-info">
+            <strong>${ls.active ? `● ${esc(t.liveNowBtn)} (${fmtCountdown(remS)})` : esc(t.liveNowBtn)}</strong>
+            <span>${esc(latestTxt)} · ${esc(t.liveSamples)}: ${esc(ls.samples_count)}</span>
+          </div>
+          <div class="live-strip-btns">
+            ${ls.csv_filename ? `<button class="btn-sync btn-fh" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
+            ${ls.active ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
+          </div>
         </div>
-        ${sparkHtml}
-        <div class="live-strip-btns">
-          ${ls.csv_filename ? `<button class="btn-sync btn-fh" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
-          ${ls.active ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
+        <div class="live-controls">
+          <div class="live-ctrl-grp">
+            ${winBtns.map(([k, lbl]) => `<button class="live-chip ${winKey === k ? "active" : ""}" data-live-win="${k}" data-mac="${esc(v.mac)}">${esc(lbl)}</button>`).join("")}
+          </div>
+          <div class="live-ctrl-grp">
+            ${scaleBtns.map(([k, lbl]) => `<button class="live-chip ${scaleKey === k ? "active" : ""}" data-live-scale="${k}" data-mac="${esc(v.mac)}">${esc(lbl)}</button>`).join("")}
+          </div>
         </div>
+        ${chartHtml}
       </div>
     `;
   }
@@ -2023,21 +2137,53 @@ class BM6ProPanel extends HTMLElement {
           color: var(--primary-text-color);
           border-color: var(--divider-color, rgba(0,0,0,0.22));
         }
-        .btn-live-stop {
+        .btn-sync.btn-live-stop {
           background: #d32f2f;
           border-color: #d32f2f;
           color: #ffffff;
         }
         .live-strip {
           display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 10px;
-          flex-wrap: wrap;
-          padding: 8px 10px;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px;
           border-radius: 9px;
           border: 1px solid rgba(3, 169, 244, 0.35);
           background: rgba(3, 169, 244, 0.08);
+        }
+        .live-strip-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .live-controls {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .live-ctrl-grp {
+          display: flex;
+          gap: 4px;
+          flex-wrap: wrap;
+        }
+        .live-chip {
+          border: 1px solid var(--divider-color, rgba(0,0,0,0.2));
+          background: var(--card-background-color, #ffffff);
+          color: var(--primary-text-color);
+          border-radius: 6px;
+          padding: 2px 7px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .live-chip.active {
+          background: var(--primary-color, #03a9f4);
+          border-color: var(--primary-color, #03a9f4);
+          color: #ffffff;
         }
         .live-strip-info {
           display: flex;
@@ -2493,6 +2639,20 @@ class BM6ProPanel extends HTMLElement {
     this.shadowRoot.getElementById("live-modal-close")?.addEventListener("click", () => { this._liveModal = null; this._render(); });
     this.shadowRoot.getElementById("live-modal-cancel")?.addEventListener("click", () => { this._liveModal = null; this._render(); });
     this.shadowRoot.getElementById("live-modal-start")?.addEventListener("click", () => this._startLiveSession());
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-win]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-mac");
+        this._liveWinByMac[mac] = btn.getAttribute("data-live-win");
+        this._render();
+      });
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-scale]")) {
+      btn.addEventListener("click", () => {
+        const mac = btn.getAttribute("data-mac");
+        this._liveScaleByMac[mac] = btn.getAttribute("data-live-scale");
+        this._render();
+      });
+    }
     for (const sel of this.shadowRoot.querySelectorAll(".crank-select")) {
       sel.addEventListener("change", (ev) => {
         const mac = sel.getAttribute("data-mac");

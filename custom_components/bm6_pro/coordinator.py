@@ -2484,7 +2484,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 if latest is not None
                 else None
             ),
-            "recent_samples": list(self._live_session_ring[-120:]),
+            "recent_samples": list(self._live_session_ring[-1800:]),
         }
 
     async def async_start_live_session(self, duration_minutes: int) -> dict[str, Any]:
@@ -2569,8 +2569,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         "soc": tel.soc,
                     }
                 )
-                if len(self._live_session_ring) > 180:
-                    self._live_session_ring = self._live_session_ring[-180:]
+                if len(self._live_session_ring) > 1800:
+                    self._live_session_ring = self._live_session_ring[-1800:]
                 csv_buffer.append(
                     f"{sample_dt.isoformat()},{tel.voltage:.2f},{v25:.2f},"
                     f"{tel.soc},{tel.temperature},{tel.charging_flag},{tel.device_flag}"
