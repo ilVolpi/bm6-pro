@@ -1009,3 +1009,167 @@ async def async_poll_bm6(
             await asyncio.wait_for(client.disconnect(), timeout=5.0)
         except Exception:  # noqa: BLE001
             pass
+
+
+async def async_run_live_session(
+    ble_device: BLEDevice,
+    stop_event: asyncio.Event,
+    duration_s: float,
+    on_sample: Callable[[BM6Telemetry], Any],
+    sample_interval_s: float = 2.0,
+    timeout: float = 8.0,
+    device_label: str | None = None,
+    ble_device_callback: Callable[[], BLEDevice | None] | None = None,
+) -> None:
+    """Maintain a dedicated GATT connection and stream live d15507 telemetry until stopped or expired."""
+    label = device_label or ble_device.address
+    disconnected_event = asyncio.Event()
+    info_event = asyncio.Event()
+    ping_event = asyncio.Event()
+    mode_event = asyncio.Event()
+    live_event = asyncio.Event()
+
+    device_flag = 0x01
+    live_packet: bytes | None = None
+
+    def _on_disconnect(_client: Any) -> None:
+        disconnected_event.set()
+
+    async def _wait_or_stop(event: asyncio.Event, wait_timeout: float) -> None:
+        if event.is_set():
+            return
+        if stop_event.is_set():
+            return
+        if disconnected_event.is_set():
+            raise BleakError(f"[{label}] Disconnected mid-session")
+
+        ev_task = asyncio.create_task(event.wait())
+        disc_task = asyncio.create_task(disconnected_event.wait())
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (ev_task, disc_task, stop_task),
+                timeout=wait_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if stop_event.is_set() or event.is_set():
+                return
+            if disconnected_event.is_set():
+                raise BleakError(f"[{label}] Disconnected mid-session")
+            if not done:
+                raise TimeoutError()
+        except BaseException:
+            for task in (ev_task, disc_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(ev_task, disc_task, stop_task, return_exceptions=True)
+            raise
+
+    def _on_notify(_sender: Any, data: bytearray) -> None:
+        nonlocal device_flag, live_packet
+        plain = _decrypt_blocks(data)
+        hex_str = plain.hex()
+        if hex_str.startswith("d15501"):
+            if len(plain) >= 7:
+                device_flag = plain[6]
+            info_event.set()
+        elif hex_str.startswith("d15502"):
+            ping_event.set()
+        elif hex_str.startswith("d15508"):
+            mode_event.set()
+        elif hex_str.startswith("d15507") and len(plain) >= 9 and not hex_str.startswith("d15507ff"):
+            live_packet = plain
+            live_event.set()
+
+    client = await establish_connection(
+        BleakClientWithServiceCache,
+        ble_device,
+        ble_device.address,
+        disconnected_callback=_on_disconnect,
+        max_attempts=2,
+        ble_device_callback=ble_device_callback,
+    )
+
+    try:
+        await client.start_notify(UUID_CHAR_NOTIFY, _on_notify)
+        await asyncio.sleep(0.08)
+
+        async def _send_cmd(cmd: bytes) -> None:
+            if disconnected_event.is_set():
+                raise BleakError(f"[{label}] Disconnected before write")
+            await client.write_gatt_char(UUID_CHAR_WRITE, _encrypt_block(cmd), response=False)
+
+        await _send_cmd(CMD_INFO)
+        await _wait_or_stop(info_event, 2.5)
+        if stop_event.is_set():
+            return
+
+        await _send_cmd(CMD_PING)
+        await _wait_or_stop(ping_event, 2.5)
+        if stop_event.is_set():
+            return
+
+        cmd_mode = bytes([0xD1, 0x55, 0x08, device_flag]) + b"\x00" * 12
+        await _send_cmd(cmd_mode)
+        try:
+            await _wait_or_stop(mode_event, 1.5)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+
+        end_mono = time.monotonic() + max(1.0, duration_s)
+        while not stop_event.is_set() and time.monotonic() < end_mono:
+            live_packet = None
+            live_event.clear()
+            await _send_cmd(CMD_LIVE)
+            await _wait_or_stop(live_event, timeout)
+            if stop_event.is_set():
+                break
+            if live_packet is None:
+                raise TimeoutError("Live telemetry packet not received")
+
+            temp_sign = -1 if live_packet[3] == 0x01 else 1
+            temperature = temp_sign * int(live_packet[4])
+            charging_flag = int(live_packet[5])
+            soc = int(live_packet[6])
+            voltage = round(int.from_bytes(live_packet[7:9], "big") / 100.0, 2)
+
+            res = on_sample(
+                BM6Telemetry(
+                    voltage=voltage,
+                    soc=soc,
+                    temperature=temperature,
+                    charging_flag=charging_flag,
+                    device_flag=device_flag,
+                )
+            )
+            if asyncio.iscoroutine(res):
+                await res
+
+            remaining = end_mono - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(
+                    stop_event.wait(),
+                    timeout=min(sample_interval_s, remaining),
+                )
+                break
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+    finally:
+        if getattr(client, "is_connected", False) and not disconnected_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    client.stop_notify(UUID_CHAR_NOTIFY), timeout=2.0
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            pass

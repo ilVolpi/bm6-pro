@@ -30,6 +30,7 @@ CONF_SCAN_INTERVAL = "scan_interval"
 CONF_AWAY_TIMEOUT = "away_timeout"
 CONF_OFFLINE_MODE = "offline_mode"
 CONF_HISTORY_SYNC = "history_sync"
+CONF_HISTORY_RECONCILE_HOURS = "history_reconcile_hours"
 CONF_MAX_CONCURRENT_BLE = "max_concurrent_ble"
 CONF_RAW_HISTORY_DUMP = "raw_history_dump"
 
@@ -37,6 +38,7 @@ CONF_RAW_HISTORY_DUMP = "raw_history_dump"
 DEFAULT_SCAN_INTERVAL = 300  # 5 minutes default to avoid proxy contention
 DEFAULT_AWAY_TIMEOUT = 180  # 3 minutes without BLE presence -> away
 DEFAULT_HISTORY_SYNC = True
+DEFAULT_HISTORY_RECONCILE_HOURS = 0  # 0 = disabled; 1..24 = periodic flash LTS reconciliation (hours)
 DEFAULT_RAW_HISTORY_DUMP = False  # Opt-in compressed raw d15505 dump archive
 DEFAULT_MAX_CONCURRENT_BLE = 1  # Serialized BLE default to prevent ESP32 Bluetooth Proxy contention
 DEFAULT_CUSTOM_V_100 = 12.89
@@ -158,6 +160,9 @@ PRESENCE_PERSIST_INTERVAL_S = 1800  # Periodic checkpoint every 30 min (plus imm
 RAW_DUMP_DIR = "bm6_pro_dumps"  # Stored under HA config dir (outside /www/ for privacy)
 RAW_DUMP_SCHEMA_VERSION = 1
 RAW_DUMP_PERIODIC_INTERVAL_S = 14 * 86400  # Periodic snapshot every 14 days when raw archive is enabled
+LIVE_CSV_DIR = "bm6_pro_live"  # Stored under HA config dir for high-frequency Live NOW CSV logs
+LIVE_SESSION_SAMPLE_INTERVAL_S = 2.0
+LIVE_SESSION_DURATIONS_MIN = (5, 10, 15, 30, 60, 120, 360, 720, 1440)
 
 # Events & Services
 EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"

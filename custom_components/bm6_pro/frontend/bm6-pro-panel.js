@@ -34,6 +34,14 @@ const I18N = {
     fhNoteRecorder: "Updates Home Assistant Long-Term Statistics (hourly buckets). Raw 1h states are not modified.",
     fhErrIntegrity: "Flash integrity check failed — transfer incomplete or corrupted.",
     fhErrOffline: "Vehicle is unreachable (Away or BLE Proxy offline).",
+    liveNowBtn: "Live NOW",
+    liveStopBtn: "Stop Live",
+    liveTitle: "Dedicated Live NOW Stream",
+    liveDuration: "Session duration",
+    liveStart: "Start Live Stream",
+    liveSamples: "Samples",
+    liveCsvBtn: "Download CSV",
+    liveWarning: "Holds 1 BLE GATT slot open for the selected duration. HA Recorder continues logging at your normal polling interval; all high-frequency samples are saved to CSV.",
     refresh: "Refresh",
     noVehicles: "No BM6 Pro vehicles configured yet.",
     addHint: "Add a BM6 sensor in Settings → Devices & Services → BM6 Pro Battery Monitor.",
@@ -154,6 +162,14 @@ const I18N = {
     fhNoteRecorder: "Aggiorna le Long-Term Statistics orarie di Home Assistant. Gli stati grezzi <= 6h non vengono modificati.",
     fhErrIntegrity: "Verifica integrità fallita — trasferimento incompleto o corrotto.",
     fhErrOffline: "Veicolo non raggiungibile (Fuori portata o Proxy BLE offline).",
+    liveNowBtn: "Live NOW",
+    liveStopBtn: "Stop Live",
+    liveTitle: "Stream Live NOW Dedicato",
+    liveDuration: "Durata sessione",
+    liveStart: "Avvia Stream Live",
+    liveSamples: "Campioni",
+    liveCsvBtn: "Scarica CSV",
+    liveWarning: "Mantiene occupato 1 slot GATT BLE per la durata scelta. Il Recorder di HA continua al normale intervallo di polling; tutti i campioni ad alta frequenza vanno nel CSV.",
     refresh: "Aggiorna",
     noVehicles: "Nessun veicolo BM6 Pro configurato.",
     addHint: "Aggiungi un sensore BM6 in Impostazioni → Dispositivi e servizi → BM6 Pro Battery Monitor.",
@@ -372,13 +388,14 @@ class BM6ProPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._narrow = false;
-    this._version = "0.8.3";
+    this._version = "0.8.4";
     this._vehicles = [];
     this._historyByMac = {};
     this._selectedCrankIdx = {};
     this._syncingMacs = new Set();
     this._syncingAll = false;
     this._fhModal = null;
+    this._liveModal = null;
     this._range = "24h";
     this._customOpen = false;
     this._customRelVal = 30;
@@ -716,18 +733,75 @@ class BM6ProPanel extends HTMLElement {
     this._render();
   }
 
+  _openLiveModal(mac) {
+    const veh = this._vehicles.find((v) => v.mac === mac);
+    this._liveModal = {
+      mac,
+      vehicleName: veh ? veh.vehicle_name : mac,
+      durationMin: 15,
+    };
+    this._render();
+  }
+
+  async _startLiveSession() {
+    if (!this._hass || !this._liveModal) return;
+    const { mac, durationMin } = this._liveModal;
+    this._liveModal = null;
+    this._render();
+    try {
+      await this._hass.callWS({
+        type: "bm6_pro/live_start",
+        mac,
+        duration_minutes: Number(durationMin) || 15,
+      });
+      await this._loadDashboardOnly(false);
+    } catch (err) {
+      console.error("BM6 Pro Live NOW start failed:", err);
+    }
+  }
+
+  async _stopLiveSession(mac) {
+    if (!this._hass || !mac) return;
+    try {
+      await this._hass.callWS({ type: "bm6_pro/live_stop", mac });
+      await this._loadDashboardOnly(false);
+    } catch (err) {
+      console.error("BM6 Pro Live NOW stop failed:", err);
+    }
+  }
+
+  async _downloadLiveCsv(mac) {
+    if (!this._hass || !mac) return;
+    try {
+      const res = await this._hass.callWS({ type: "bm6_pro/live_csv", mac });
+      if (!res || !res.ok || !res.csv_text) return;
+      const blob = new Blob([res.csv_text], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = res.filename || "bm6_live.csv";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("BM6 Pro CSV download failed:", err);
+    }
+  }
+
   _tickInPlace() {
     if (!this._renderedOnce || !this._vehicles.length) return;
     this._tickCount += 1;
     const anyDue = this._updateCountdownsInPlace();
+    const anyLiveSession = this._vehicles.some((v) => v.live_session?.active);
 
     if (this._tickCount % 15 === 0) {
       this._updateRelativeTimesInPlace();
     }
 
-    if (anyDue && (Date.now() - this._lastDueFetchMs) >= 5000) {
+    if ((anyDue && (Date.now() - this._lastDueFetchMs) >= 5000) || (anyLiveSession && this._tickCount % 3 === 0)) {
       this._lastDueFetchMs = Date.now();
-      this._loadDashboardOnly(true).catch(() => {});
+      this._loadDashboardOnly(false).catch(() => {});
     }
   }
 
@@ -1296,6 +1370,9 @@ class BM6ProPanel extends HTMLElement {
             </div>
           </div>
           <div class="veh-actions">
+            ${v.live_session?.active
+              ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>`
+              : `<button class="btn-sync btn-fh" data-live-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online || !v.live.in_box ? "disabled" : ""}>${esc(t.liveNowBtn)}</button>`}
             <button class="btn-sync btn-fh" data-fh-mac="${esc(v.mac)}" ${isSyncing || !v.live.scanner_online || !v.live.in_box ? "disabled" : ""}>
               ${esc(t.fullHistoryBtn)}
             </button>
@@ -1304,6 +1381,7 @@ class BM6ProPanel extends HTMLElement {
             </button>
           </div>
         </div>
+        ${this._buildLiveSessionStripHtml(v, t)}
 
         <div class="adv-banner ${freshness.isStale ? "adv-stale" : ""}" style="background:${cStyle.bg}; border-color:${cStyle.border}; color:${cStyle.fg}">
           <span class="adv-dot" style="background:${cStyle.dot}"></span>
@@ -1535,6 +1613,77 @@ class BM6ProPanel extends HTMLElement {
           }).join("")}
         </div>
         ${customPanelHtml}
+      </div>
+    `;
+  }
+
+  _buildLiveSessionStripHtml(v, t) {
+    const ls = v.live_session;
+    if (!ls || (!ls.active && !(ls.samples_count > 0 && ls.csv_filename))) return "";
+    const pts = ls.recent_samples || [];
+    let sparkHtml = "";
+    if (pts.length >= 2) {
+      const vals = pts.map((p) => p.v);
+      const lo = Math.min(...vals) - 0.05;
+      const hi = Math.max(...vals) + 0.05;
+      const span = Math.max(0.1, hi - lo);
+      const poly = pts.map((p, i) => {
+        const x = (i / (pts.length - 1)) * 180;
+        const y = 26 - ((p.v - lo) / span) * 22;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(" ");
+      sparkHtml = `<svg width="180" height="28" viewBox="0 0 180 28" style="flex-shrink:0"><polyline points="${poly}" fill="none" stroke="#03a9f4" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
+    }
+    const latestTxt = ls.latest
+      ? `${fmtNum(ls.latest.voltage, 2)}V · ${ls.latest.temperature}°C · ${ls.latest.soc}%`
+      : "—";
+    const remS = ls.active && ls.ends_at
+      ? Math.max(0, Math.floor((new Date(ls.ends_at).getTime() - Date.now()) / 1000))
+      : 0;
+    return `
+      <div class="live-strip">
+        <div class="live-strip-info">
+          <strong>${ls.active ? `● ${esc(t.liveNowBtn)} (${fmtCountdown(remS)})` : esc(t.liveNowBtn)}</strong>
+          <span>${esc(latestTxt)} · ${esc(t.liveSamples)}: ${esc(ls.samples_count)}</span>
+        </div>
+        ${sparkHtml}
+        <div class="live-strip-btns">
+          ${ls.csv_filename ? `<button class="btn-sync btn-fh" data-live-csv="${esc(v.mac)}">${esc(t.liveCsvBtn)}</button>` : ""}
+          ${ls.active ? `<button class="btn-sync btn-live-stop" data-live-stop="${esc(v.mac)}">${esc(t.liveStopBtn)}</button>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
+  _buildLiveModalHtml(t) {
+    const m = this._liveModal;
+    if (!m) return "";
+    const opts = [
+      [5, "5 min"], [10, "10 min"], [15, "15 min"], [30, "30 min"],
+      [60, "1h"], [120, "2h"], [360, "6h"], [720, "12h"], [1440, "24h"],
+    ];
+    return `
+      <div class="fh-backdrop" role="dialog" aria-modal="true">
+        <div class="fh-modal">
+          <div class="fh-head">
+            <div>
+              <div class="fh-title">${esc(t.liveTitle)}</div>
+              <div class="fh-sub">${esc(m.vehicleName)} (${esc(m.mac)})</div>
+            </div>
+            <button class="fh-btn-sec" id="live-modal-close">✕</button>
+          </div>
+          <div class="fh-sub">${esc(t.liveDuration)}</div>
+          <div class="live-dur-grid">
+            ${opts.map(([val, lbl]) => `
+              <button class="range-btn ${m.durationMin === val ? "active" : ""}" data-live-dur="${val}">${esc(lbl)}</button>
+            `).join("")}
+          </div>
+          <div class="fh-sub">${esc(t.liveWarning)}</div>
+          <div class="fh-actions">
+            <button class="fh-btn-sec" id="live-modal-cancel">${esc(t.fhDiscard)}</button>
+            <button class="fh-btn-primary" id="live-modal-start">${esc(t.liveStart)}</button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -1873,6 +2022,37 @@ class BM6ProPanel extends HTMLElement {
           background: transparent;
           color: var(--primary-text-color);
           border-color: var(--divider-color, rgba(0,0,0,0.22));
+        }
+        .btn-live-stop {
+          background: #d32f2f;
+          border-color: #d32f2f;
+          color: #ffffff;
+        }
+        .live-strip {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          padding: 8px 10px;
+          border-radius: 9px;
+          border: 1px solid rgba(3, 169, 244, 0.35);
+          background: rgba(3, 169, 244, 0.08);
+        }
+        .live-strip-info {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          font-size: 11.5px;
+        }
+        .live-strip-btns {
+          display: flex;
+          gap: 6px;
+        }
+        .live-dur-grid {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px;
         }
         .fh-backdrop {
           position: fixed;
@@ -2255,6 +2435,7 @@ class BM6ProPanel extends HTMLElement {
         ${mainContent}
       </main>
       ${this._buildFullHistoryModalHtml(t)}
+      ${this._buildLiveModalHtml(t)}
     `;
 
     const menuBtn = this.shadowRoot.querySelector("ha-menu-button");
@@ -2292,6 +2473,26 @@ class BM6ProPanel extends HTMLElement {
     for (const btn of this.shadowRoot.querySelectorAll("[data-fh-apply]")) {
       btn.addEventListener("click", () => this._applyFullHistory(btn.getAttribute("data-fh-apply")));
     }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-mac]")) {
+      btn.addEventListener("click", () => this._openLiveModal(btn.getAttribute("data-live-mac")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-stop]")) {
+      btn.addEventListener("click", () => this._stopLiveSession(btn.getAttribute("data-live-stop")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-csv]")) {
+      btn.addEventListener("click", () => this._downloadLiveCsv(btn.getAttribute("data-live-csv")));
+    }
+    for (const btn of this.shadowRoot.querySelectorAll("[data-live-dur]")) {
+      btn.addEventListener("click", () => {
+        if (this._liveModal) {
+          this._liveModal.durationMin = Number(btn.getAttribute("data-live-dur")) || 15;
+          this._render();
+        }
+      });
+    }
+    this.shadowRoot.getElementById("live-modal-close")?.addEventListener("click", () => { this._liveModal = null; this._render(); });
+    this.shadowRoot.getElementById("live-modal-cancel")?.addEventListener("click", () => { this._liveModal = null; this._render(); });
+    this.shadowRoot.getElementById("live-modal-start")?.addEventListener("click", () => this._startLiveSession());
     for (const sel of this.shadowRoot.querySelectorAll(".crank-select")) {
       sel.addEventListener("change", (ev) => {
         const mac = sel.getAttribute("data-mac");

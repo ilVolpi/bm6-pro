@@ -49,6 +49,7 @@ from .bm6_protocol import (
     HistorySample,
     HistoryTransferStats,
     async_poll_bm6,
+    async_run_live_session,
 )
 from .const import (
     ADVISORY_CHARGE_ASAP,
@@ -69,6 +70,7 @@ from .const import (
     CONF_BATTERY_TYPE,
     CONF_CUSTOM_V_0,
     CONF_CUSTOM_V_100,
+    CONF_HISTORY_RECONCILE_HOURS,
     CONF_HISTORY_SYNC,
     CONF_MAC,
     CONF_MAX_CONCURRENT_BLE,
@@ -82,6 +84,7 @@ from .const import (
     DEFAULT_BATTERY_TYPE,
     DEFAULT_CUSTOM_V_0,
     DEFAULT_CUSTOM_V_100,
+    DEFAULT_HISTORY_RECONCILE_HOURS,
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
     DEFAULT_OFFLINE_MODE,
@@ -109,6 +112,8 @@ from .const import (
     HISTORY_PROTOCOL_MAX_RECORDS,
     HISTORY_RETURN_MAX_RECORDS,
     HISTORY_STEP_SECONDS,
+    LIVE_CSV_DIR,
+    LIVE_SESSION_SAMPLE_INTERVAL_S,
     OCV_TEMP_COEFF_V_PER_C,
     PRESENCE_PERSIST_INTERVAL_S,
     RAW_DUMP_DIR,
@@ -143,6 +148,17 @@ def _write_gzip_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     with gzip.open(tmp_path, "wt", encoding="utf-8", compresslevel=6) as fh:
         json.dump(payload, fh, separators=(",", ":"))
     tmp_path.replace(path)
+
+
+def _append_csv_lines(path: Path, header: str, lines: list[str]) -> None:
+    """Append CSV lines to a file, writing header if new (runs in executor)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not path.exists()
+    with path.open("a", encoding="utf-8", newline="") as fh:
+        if is_new:
+            fh.write(header + "\n")
+        for line in lines:
+            fh.write(line + "\n")
 
 
 def _parse_iso_dt(value: Any) -> datetime | None:
@@ -207,6 +223,22 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.history_sync_enabled: bool = opts.get(
             CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC)
         )
+        self.history_reconcile_hours: int = max(
+            0,
+            min(
+                24,
+                int(
+                    opts.get(
+                        CONF_HISTORY_RECONCILE_HOURS,
+                        data.get(
+                            CONF_HISTORY_RECONCILE_HOURS,
+                            DEFAULT_HISTORY_RECONCILE_HOURS,
+                        ),
+                    )
+                ),
+            ),
+        )
+        self.last_reconcile_at: datetime | None = None
         self.raw_history_dump_enabled: bool = bool(
             opts.get(
                 CONF_RAW_HISTORY_DUMP,
@@ -272,6 +304,15 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
         self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
         self._pending_history_preview: dict[str, Any] | None = None
+        self._live_session_task: asyncio.Task[None] | None = None
+        self._live_session_stop_event: asyncio.Event | None = None
+        self._live_session_started_at: datetime | None = None
+        self._live_session_ends_at: datetime | None = None
+        self._live_session_samples: int = 0
+        self._live_session_csv_path: Path | None = None
+        self._live_session_error: str | None = None
+        self._live_session_latest: BM6Telemetry | None = None
+        self._live_session_ring: list[dict[str, Any]] = []
         self._poll_done_event = asyncio.Event()
         self._poll_done_event.set()
         self._last_persisted_monotonic: float | None = None
@@ -1067,6 +1108,11 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     self._mark_returned(now, trigger_refresh=True)
                     return
 
+        # Never declare Away while a dedicated Live NOW GATT session is open (advertising pauses while connected)
+        if self.is_live_session_active:
+            self._last_seen_monotonic = time.monotonic()
+            return
+
         # Never declare Away mid-poll while waiting on the BLE semaphore or talking over GATT
         if self._active_poll_phase in ("queued", "polling"):
             return
@@ -1217,7 +1263,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._last_seen_monotonic = time.monotonic()
             self._mark_returned(now, trigger_refresh=False)
 
-        if not self.is_in_box:
+        if not self.is_in_box and not self.is_live_session_active:
             self._last_poll_skipped_reason = "away"
             if self._manual_sync_pending:
                 _LOGGER.warning(
@@ -1226,6 +1272,25 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 )
             else:
                 _LOGGER.debug("%s is away: skipping GATT poll", self.log_label)
+            return self.last_valid_telemetry
+
+        # When a dedicated Live NOW session is streaming, feed HA sensors at normal scan_interval
+        # without opening a competing GATT connection.
+        if (
+            self.is_live_session_active
+            and self._live_session_latest is not None
+            and not self._manual_sync_pending
+            and self._pending_history_records == 0
+        ):
+            now = dt_util.utcnow()
+            self.last_poll_success = now
+            self.last_seen = now
+            self._last_seen_monotonic = time.monotonic()
+            self.is_in_box = True
+            self.last_valid_telemetry = self._live_session_latest
+            self._update_voltage_analytics(now)
+            if self.update_interval:
+                self.next_poll_at = now + self.update_interval
             return self.last_valid_telemetry
 
         if ble_device is None:
@@ -1264,6 +1329,31 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 )
                 history_window_start = self._pending_history_window_start
                 is_auto_backfill = self._pending_history_is_auto
+                is_reconcile_run = False
+
+                # Periodic LTS reconciliation against BM6 flash (Overwrite Differing)
+                if (
+                    records_to_fetch == 0
+                    and self.history_sync_enabled
+                    and self.history_reconcile_hours > 0
+                    and self._first_poll_done
+                ):
+                    now_rec = dt_util.utcnow()
+                    if (
+                        self.last_reconcile_at is None
+                        or (now_rec - self.last_reconcile_at).total_seconds()
+                        >= self.history_reconcile_hours * 3600
+                    ):
+                        records_to_fetch = min(
+                            HISTORY_RETURN_MAX_RECORDS,
+                            self.history_reconcile_hours * 30 + 35,
+                        )
+                        should_import_history = True
+                        should_overwrite_history = True
+                        history_window_start = now_rec - timedelta(
+                            hours=self.history_reconcile_hours + 1
+                        )
+                        is_reconcile_run = True
 
                 # Periodic archival snapshot for long-parked vehicles when raw archive is enabled
                 if (
@@ -1436,6 +1526,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
                 if telemetry.history:
                     self.last_history_sync = self.last_poll_success
+                    if is_reconcile_run:
+                        self.last_reconcile_at = self.last_poll_success
                     self.last_history_count = len(telemetry.history)
                     oldest_sample_ts = dt_util.as_utc(telemetry.history[0].timestamp)
                     newest_sample_ts = dt_util.as_utc(telemetry.history[-1].timestamp)
@@ -2352,6 +2444,204 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             "next_poll_at": next_at,
         }
 
+    @property
+    def is_live_session_active(self) -> bool:
+        """Return True while a dedicated Live NOW GATT session is running."""
+        return (
+            self._live_session_task is not None
+            and not self._live_session_task.done()
+        )
+
+    def get_live_session_status(self) -> dict[str, Any]:
+        """Return current Live NOW session status, latest reading, and recent ring samples."""
+        latest = self._live_session_latest
+        return {
+            "active": self.is_live_session_active,
+            "started_at": (
+                dt_util.as_utc(self._live_session_started_at).isoformat()
+                if self._live_session_started_at
+                else None
+            ),
+            "ends_at": (
+                dt_util.as_utc(self._live_session_ends_at).isoformat()
+                if self._live_session_ends_at
+                else None
+            ),
+            "samples_count": self._live_session_samples,
+            "csv_filename": (
+                self._live_session_csv_path.name
+                if self._live_session_csv_path is not None
+                else None
+            ),
+            "error": self._live_session_error,
+            "latest": (
+                {
+                    "voltage": latest.voltage,
+                    "soc": latest.soc,
+                    "temperature": latest.temperature,
+                    "charging_flag": latest.charging_flag,
+                }
+                if latest is not None
+                else None
+            ),
+            "recent_samples": list(self._live_session_ring[-120:]),
+        }
+
+    async def async_start_live_session(self, duration_minutes: int) -> dict[str, Any]:
+        """Start a time-bounded dedicated GATT Live NOW session logging to CSV."""
+        if self.is_live_session_active:
+            return {"ok": True, **self.get_live_session_status()}
+
+        self.scanner_online = self._check_scanner_online()
+        if not self.scanner_online:
+            return {"ok": False, "error": "proxy_offline"}
+        if not self.is_in_box:
+            return {"ok": False, "error": "away"}
+
+        ble_device = bluetooth.async_ble_device_from_address(
+            self.hass, self.mac, connectable=True
+        )
+        if ble_device is None:
+            return {"ok": False, "error": "not_reachable"}
+
+        dur_min = max(1, min(1440, int(duration_minutes)))
+        now = dt_util.utcnow()
+        ts_slug = now.strftime("%Y%m%dT%H%M%SZ")
+        csv_path = Path(
+            self.hass.config.path(LIVE_CSV_DIR, f"{self._mac_slug}_{ts_slug}.csv")
+        )
+
+        stop_event = asyncio.Event()
+        self._live_session_stop_event = stop_event
+        self._live_session_started_at = now
+        self._live_session_ends_at = now + timedelta(minutes=dur_min)
+        self._live_session_samples = 0
+        self._live_session_csv_path = csv_path
+        self._live_session_error = None
+        self._live_session_ring = []
+        self._live_session_latest = None
+
+        csv_header = "timestamp_utc,voltage,voltage_25c,soc,temperature,charging_flag,device_flag"
+        prof = self._get_profile()
+        temp_comp = bool(prof.get("temp_comp", True))
+        end_mono = time.monotonic() + dur_min * 60.0
+
+        async def _live_runner() -> None:
+            csv_buffer: list[str] = []
+
+            async def _flush_csv() -> None:
+                if not csv_buffer:
+                    return
+                batch = list(csv_buffer)
+                csv_buffer.clear()
+                try:
+                    await self.hass.async_add_executor_job(
+                        _append_csv_lines, csv_path, csv_header, batch
+                    )
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("%s: live CSV write failed: %s", self.log_label, err)
+
+            def _resolve_live_dev() -> Any:
+                return (
+                    bluetooth.async_ble_device_from_address(
+                        self.hass, self.mac, connectable=True
+                    )
+                    or ble_device
+                )
+
+            async def _on_live_sample(tel: BM6Telemetry) -> None:
+                sample_dt = dt_util.utcnow()
+                v25 = (
+                    round(
+                        tel.voltage - OCV_TEMP_COEFF_V_PER_C * (tel.temperature - 25.0),
+                        2,
+                    )
+                    if temp_comp
+                    else tel.voltage
+                )
+                self._live_session_latest = tel
+                self._live_session_samples += 1
+                self._live_session_ring.append(
+                    {
+                        "t": int(sample_dt.timestamp() * 1000),
+                        "v": tel.voltage,
+                        "temp": tel.temperature,
+                        "soc": tel.soc,
+                    }
+                )
+                if len(self._live_session_ring) > 180:
+                    self._live_session_ring = self._live_session_ring[-180:]
+                csv_buffer.append(
+                    f"{sample_dt.isoformat()},{tel.voltage:.2f},{v25:.2f},"
+                    f"{tel.soc},{tel.temperature},{tel.charging_flag},{tel.device_flag}"
+                )
+                if len(csv_buffer) >= 5:
+                    await _flush_csv()
+
+            try:
+                _LOGGER.info(
+                    "%s: starting Live NOW session (%d min -> %s)",
+                    self.log_label,
+                    dur_min,
+                    csv_path.name,
+                )
+                while not stop_event.is_set() and time.monotonic() < end_mono:
+                    remaining_s = max(1.0, end_mono - time.monotonic())
+                    dev = _resolve_live_dev()
+                    try:
+                        await async_run_live_session(
+                            dev,
+                            stop_event=stop_event,
+                            duration_s=remaining_s,
+                            on_sample=_on_live_sample,
+                            sample_interval_s=LIVE_SESSION_SAMPLE_INTERVAL_S,
+                            device_label=self.log_label,
+                            ble_device_callback=_resolve_live_dev,
+                        )
+                    except Exception as err:  # noqa: BLE001
+                        self._live_session_error = str(err)
+                        _LOGGER.warning(
+                            "%s: Live NOW session interrupted (%s), retrying in 2s",
+                            self.log_label,
+                            err,
+                        )
+                        try:
+                            await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+                        except (asyncio.TimeoutError, TimeoutError):
+                            pass
+            finally:
+                await _flush_csv()
+                _LOGGER.info(
+                    "%s: Live NOW session ended (%d samples logged)",
+                    self.log_label,
+                    self._live_session_samples,
+                )
+
+        self._live_session_task = self.hass.async_create_task(_live_runner())
+        return {"ok": True, **self.get_live_session_status()}
+
+    async def async_stop_live_session(self) -> dict[str, Any]:
+        """Stop any active Live NOW session cleanly and flush its CSV."""
+        if self._live_session_stop_event is not None:
+            self._live_session_stop_event.set()
+        if self._live_session_task is not None and not self._live_session_task.done():
+            try:
+                await asyncio.wait_for(self._live_session_task, timeout=8.0)
+            except (asyncio.TimeoutError, TimeoutError):
+                self._live_session_task.cancel()
+        return {"ok": True, **self.get_live_session_status()}
+
+    async def async_get_live_csv(self) -> dict[str, Any]:
+        """Read the latest Live NOW CSV file for UI download."""
+        path = self._live_session_csv_path
+        if path is None or not path.exists():
+            return {"ok": False, "error": "no_csv"}
+        try:
+            text = await self.hass.async_add_executor_job(path.read_text, "utf-8")
+            return {"ok": True, "filename": path.name, "csv_text": text}
+        except Exception as err:  # noqa: BLE001
+            return {"ok": False, "error": str(err)}
+
     def async_shutdown_listeners(self) -> None:
         """Unsubscribe BLE callbacks and timers."""
         if self._unsub_adv:
@@ -2363,6 +2653,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if self._unsub_stop:
             self._unsub_stop()
             self._unsub_stop = None
+        if self._live_session_stop_event is not None:
+            self._live_session_stop_event.set()
+        if self._live_session_task is not None and not self._live_session_task.done():
+            self._live_session_task.cancel()
         if (
             self._active_manual_sync_task is not None
             and not self._active_manual_sync_task.done()

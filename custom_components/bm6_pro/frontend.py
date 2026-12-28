@@ -314,6 +314,7 @@ async def _serialize_vehicle(
             "archive_count": len(coordinator.cranking_archive),
             "recent_archive": recent_archive,
         },
+        "live_session": coordinator.get_live_session_status(),
     }
 
 
@@ -509,7 +510,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, poll countdown, and cranking data."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.3"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.4"))
     connection.send_result(
         msg["id"],
         {
@@ -869,6 +870,75 @@ async def ws_bm6_history_apply(
     connection.send_result(msg["id"], result)
 
 
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "bm6_pro/live_start",
+        vol.Required("mac"): str,
+        vol.Required("duration_minutes"): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=1440)
+        ),
+    }
+)
+@websocket_api.async_response
+async def ws_bm6_live_start(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Start a dedicated time-bounded Live NOW GATT session."""
+    mac = str(msg["mac"]).strip().upper()
+    coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
+    if coord is None:
+        connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
+        return
+    result = await coord.async_start_live_session(int(msg["duration_minutes"]))
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "bm6_pro/live_stop",
+        vol.Required("mac"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_bm6_live_stop(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Stop an active Live NOW GATT session."""
+    mac = str(msg["mac"]).strip().upper()
+    coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
+    if coord is None:
+        connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
+        return
+    result = await coord.async_stop_live_session()
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "bm6_pro/live_csv",
+        vol.Required("mac"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_bm6_live_csv(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return the latest Live NOW CSV log for browser download."""
+    mac = str(msg["mac"]).strip().upper()
+    coord = next((c for c in _get_coordinators(hass) if c.mac == mac), None)
+    if coord is None:
+        connection.send_error(msg["id"], "not_found", f"Vehicle {mac} not found")
+        return
+    result = await coord.async_get_live_csv()
+    connection.send_result(msg["id"], result)
+
+
 async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
     """Register static assets, WebSocket commands, and the BM6 Pro sidebar panel."""
     domain_data = hass.data.setdefault(DOMAIN, {})
@@ -878,6 +948,9 @@ async def async_register_frontend(hass: HomeAssistant, version: str) -> None:
         websocket_api.async_register_command(hass, ws_bm6_history)
         websocket_api.async_register_command(hass, ws_bm6_history_preview)
         websocket_api.async_register_command(hass, ws_bm6_history_apply)
+        websocket_api.async_register_command(hass, ws_bm6_live_start)
+        websocket_api.async_register_command(hass, ws_bm6_live_stop)
+        websocket_api.async_register_command(hass, ws_bm6_live_csv)
         domain_data["_ws_registered"] = True
 
     if not domain_data.get("_static_registered") and FRONTEND_DIR.is_dir():
