@@ -275,6 +275,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.last_cranking: CrankingData | None = None
         self.cranking_archive: list[dict[str, Any]] = []
         self.unfilled_gaps: list[dict[str, Any]] = []
+        self.recent_flash_samples: list[tuple[int, float]] = []
         self.last_poll_success: datetime | None = None
         self.last_history_sync: datetime | None = None
         self.last_raw_dump: datetime | None = None
@@ -456,6 +457,9 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 ],
             },
             "unfilled_gaps": self.unfilled_gaps,
+            "recent_flash_samples": [
+                [ts, v] for ts, v in self.recent_flash_samples[-1440:]
+            ],
             "last_cranking": self.last_cranking.to_storage_dict() if self.last_cranking else None,
             "cranking_archive": self.cranking_archive,
         }
@@ -535,6 +539,22 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         }
                     )
             self.unfilled_gaps = cleaned_gaps[-UNFILLED_GAP_MAX_ENTRIES:]
+
+        raw_recent_flash = stored.get("recent_flash_samples")
+        if isinstance(raw_recent_flash, list) and not self.recent_flash_samples:
+            cutoff_s = int(dt_util.utcnow().timestamp()) - 48 * 3600
+            loaded_flash: list[tuple[int, float]] = []
+            for pair in raw_recent_flash:
+                if isinstance(pair, list) and len(pair) == 2:
+                    try:
+                        ts_s = int(pair[0])
+                        v_val = round(float(pair[1]), 3)
+                        if ts_s >= cutoff_s:
+                            loaded_flash.append((ts_s, v_val))
+                    except (TypeError, ValueError):
+                        continue
+            loaded_flash.sort(key=lambda x: x[0])
+            self.recent_flash_samples = loaded_flash[-1440:]
 
         raw_analytics = stored.get("analytics")
         if isinstance(raw_analytics, dict):
@@ -640,6 +660,21 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 _LOGGER.debug("%s: www cranking export skipped: %s", self.log_label, err)
 
         return not is_duplicate
+
+    def _merge_recent_flash_samples(self, samples: list[HistorySample]) -> None:
+        """Cache the last 48h of 2-minute flash samples so 1h–24h charts have zero gaps."""
+        if not samples:
+            return
+        cutoff_s = int(dt_util.utcnow().timestamp()) - 48 * 3600
+        by_min: dict[int, tuple[int, float]] = {
+            ts // 60: (ts, v) for ts, v in self.recent_flash_samples if ts >= cutoff_s
+        }
+        for s in samples:
+            ts_s = int(dt_util.as_utc(s.timestamp).timestamp())
+            if ts_s >= cutoff_s:
+                by_min[ts_s // 60] = (ts_s, round(float(s.voltage), 3))
+        merged = sorted(by_min.values(), key=lambda x: x[0])
+        self.recent_flash_samples = merged[-1440:]
 
     def _compute_needed_history_records(self, gap_seconds: float) -> int:
         """Compute records needed to cover a real absence/downtime plus 1h boundary margin."""
@@ -1526,6 +1561,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     self._history_retry_count = 0
 
                 if telemetry.history:
+                    self._merge_recent_flash_samples(telemetry.history)
                     self.last_history_sync = self.last_poll_success
                     if is_reconcile_run:
                         self.last_reconcile_at = self.last_poll_success
@@ -1828,6 +1864,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                     "history_stats": stats.to_dict() if stats else None,
                 }
 
+            if telemetry.history:
+                self._merge_recent_flash_samples(telemetry.history)
             hourly = self._bucket_completed_hourly_samples(telemetry.history)
             completed_hours = sorted(hourly.keys())
             if not completed_hours:
@@ -1973,6 +2011,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
             self._resolve_unfilled_gaps_with_range(
                 preview["oldest_ts"], preview["newest_ts"]
             )
+        self._merge_recent_flash_samples(samples)
         await self.async_persist_state()
         self.async_set_updated_data(self.last_valid_telemetry)
 
