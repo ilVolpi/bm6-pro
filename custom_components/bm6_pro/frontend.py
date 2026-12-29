@@ -510,8 +510,8 @@ def _fill_raw_gaps_with_flash(
     window_end_ms: int,
     cutoff_ms: int | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Backfill raw 'unavailable' gaps in <=6h charts using cached 2-min BM6 flash samples."""
-    if not raw_gaps or not flash_samples:
+    """Backfill raw 'unavailable' gaps AND >10m hold_last jumps in <=6h charts using cached 2-min flash."""
+    if not flash_samples:
         return points, raw_gaps
 
     eff_end = min(window_end_ms, cutoff_ms) if cutoff_ms is not None else window_end_ms
@@ -544,8 +544,17 @@ def _fill_raw_gaps_with_flash(
         if ge - in_gap[-1][0] >= 600_000:
             remaining_gaps.append({"start_ms": in_gap[-1][0], "end_ms": ge, "reason": g["reason"]})
 
+    # Also fill >10m silent spans between consecutive raw points (e.g. hold_last while Away)
+    for i in range(1, len(points)):
+        t_prev = points[i - 1]["t"]
+        t_cur = points[i]["t"]
+        if t_cur - t_prev > 600_000:
+            for t, v in flash_pts:
+                if t_prev < t < t_cur:
+                    added_pts.append({"t": t, "mean": v, "min": v, "max": v})
+
     if not added_pts:
-        return points, raw_gaps
+        return points, remaining_gaps
 
     by_t: dict[int, dict[str, Any]] = {p["t"]: p for p in points}
     for p in added_pts:
@@ -562,7 +571,7 @@ def _merge_5min_with_flash(
     cutoff_ms: int | None,
     active_gaps: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Fill missing 5-minute buckets in 12h/24h charts using cached 2-min BM6 flash samples."""
+    """Fill missing (or replace flat hold_last) 5-minute buckets in 12h/24h charts using 2-min flash."""
     if not flash_samples:
         return points
     eff_end = min(window_end_ms, cutoff_ms) if cutoff_ms is not None else window_end_ms
@@ -582,22 +591,23 @@ def _merge_5min_with_flash(
     if not buckets:
         return points
 
-    existing_buckets = {(p["t"] // 300_000) * 300_000 for p in points}
-    added = False
+    by_bucket: dict[int, dict[str, Any]] = {
+        (p["t"] // 300_000) * 300_000: p for p in points
+    }
+    changed = False
     for b_ms, vals in buckets.items():
-        if b_ms in existing_buckets:
-            continue
-        points.append(
-            {
+        existing = by_bucket.get(b_ms)
+        # Fill missing bucket, or upgrade flat synthetic hold_last bucket when flash shows variation
+        if existing is None or (len(vals) >= 2 and existing["min"] == existing["max"] and min(vals) != max(vals)):
+            by_bucket[b_ms] = {
                 "t": b_ms,
                 "mean": round(sum(vals) / len(vals), 3),
                 "min": min(vals),
                 "max": max(vals),
             }
-        )
-        added = True
-    if added:
-        points.sort(key=lambda p: p["t"])
+            changed = True
+    if changed:
+        return sorted(by_bucket.values(), key=lambda p: p["t"])
     return points
 
 
