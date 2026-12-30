@@ -26,7 +26,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
 from .bm6_protocol import BM6Telemetry, CrankingData
-from .const import ADVISORY_COLORS, ADVISORY_OPTIONS, CRANKING_STATUS_OPTIONS, DOMAIN, OFFLINE_MODE_UNAVAILABLE
+from .const import ADVISORY_COLORS, ADVISORY_OPTIONS, CRANKING_STATUS_OPTIONS, DOMAIN
 from .coordinator import BM6ProCoordinator
 
 
@@ -75,12 +75,7 @@ class BM6BaseSensor(
 
     @property
     def available(self) -> bool:
-        if (
-            self.coordinator.offline_mode == OFFLINE_MODE_UNAVAILABLE
-            and (not self.coordinator.is_in_box or not self.coordinator.scanner_online)
-        ):
-            return False
-        return True
+        return self.coordinator.is_in_box and self.coordinator.scanner_online
 
 
 class BM6VoltageSensor(BM6BaseSensor):

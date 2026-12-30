@@ -75,7 +75,6 @@ from .const import (
     CONF_MAC,
     CONF_MAX_CONCURRENT_BLE,
     CONF_NAME,
-    CONF_OFFLINE_MODE,
     CONF_RAW_HISTORY_DUMP,
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
@@ -87,7 +86,6 @@ from .const import (
     DEFAULT_HISTORY_RECONCILE_HOURS,
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
-    DEFAULT_OFFLINE_MODE,
     DEFAULT_RAW_HISTORY_DUMP,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SOC_MODE,
@@ -204,9 +202,6 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         )
         self.away_timeout: int = opts.get(
             CONF_AWAY_TIMEOUT, data.get(CONF_AWAY_TIMEOUT, DEFAULT_AWAY_TIMEOUT)
-        )
-        self.offline_mode: str = opts.get(
-            CONF_OFFLINE_MODE, data.get(CONF_OFFLINE_MODE, DEFAULT_OFFLINE_MODE)
         )
         self.battery_type: str = opts.get(
             CONF_BATTERY_TYPE, data.get(CONF_BATTERY_TYPE, DEFAULT_BATTERY_TYPE)

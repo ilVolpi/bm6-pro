@@ -32,7 +32,6 @@ from .const import (
     CONF_MAC,
     CONF_MAX_CONCURRENT_BLE,
     CONF_NAME,
-    CONF_OFFLINE_MODE,
     CONF_RAW_HISTORY_DUMP,
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
@@ -43,13 +42,10 @@ from .const import (
     DEFAULT_HISTORY_RECONCILE_HOURS,
     DEFAULT_HISTORY_SYNC,
     DEFAULT_MAX_CONCURRENT_BLE,
-    DEFAULT_OFFLINE_MODE,
     DEFAULT_RAW_HISTORY_DUMP,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SOC_MODE,
     DOMAIN,
-    OFFLINE_MODE_HOLD,
-    OFFLINE_MODE_UNAVAILABLE,
     SOC_MODE_DEVICE,
     SOC_MODE_VOLTAGE,
     STORAGE_VERSION,
@@ -70,11 +66,6 @@ BATTERY_TYPE_OPTIONS = {
 SOC_MODE_OPTIONS = {
     SOC_MODE_DEVICE: "Smart Power Algorithm (BM6 Device Native)",
     SOC_MODE_VOLTAGE: "Voltage-Mapped Power (Direct Voltage Curve)",
-}
-
-OFFLINE_MODE_OPTIONS = {
-    OFFLINE_MODE_UNAVAILABLE: "Show Unavailable while away (Recommended — keeps Recorder history clean)",
-    OFFLINE_MODE_HOLD: "Hold last valid value (Legacy — logs flat Recorder history while away)",
 }
 
 
@@ -215,7 +206,6 @@ class BM6ProConfigFlow(ConfigFlow, domain=DOMAIN):
                         CONF_SCAN_INTERVAL: user_input[CONF_SCAN_INTERVAL],
                         CONF_AWAY_TIMEOUT: user_input[CONF_AWAY_TIMEOUT],
                         CONF_MAX_CONCURRENT_BLE: user_input[CONF_MAX_CONCURRENT_BLE],
-                        CONF_OFFLINE_MODE: user_input[CONF_OFFLINE_MODE],
                         CONF_HISTORY_SYNC: user_input[CONF_HISTORY_SYNC],
                     },
                 )
@@ -263,9 +253,6 @@ class BM6ProConfigFlow(ConfigFlow, domain=DOMAIN):
         )
         schema_dict[vol.Required(CONF_MAX_CONCURRENT_BLE, default=DEFAULT_MAX_CONCURRENT_BLE)] = vol.All(
             vol.Coerce(int), vol.Range(min=1, max=3)
-        )
-        schema_dict[vol.Required(CONF_OFFLINE_MODE, default=DEFAULT_OFFLINE_MODE)] = vol.In(
-            OFFLINE_MODE_OPTIONS
         )
         schema_dict[vol.Required(CONF_HISTORY_SYNC, default=DEFAULT_HISTORY_SYNC)] = bool
 
@@ -384,7 +371,6 @@ class BM6ProOptionsFlow(OptionsFlow):
         cur_interval = opts.get(CONF_SCAN_INTERVAL, data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
         cur_away = opts.get(CONF_AWAY_TIMEOUT, data.get(CONF_AWAY_TIMEOUT, DEFAULT_AWAY_TIMEOUT))
         cur_conc = opts.get(CONF_MAX_CONCURRENT_BLE, data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE))
-        cur_mode = opts.get(CONF_OFFLINE_MODE, data.get(CONF_OFFLINE_MODE, DEFAULT_OFFLINE_MODE))
         cur_hist = opts.get(CONF_HISTORY_SYNC, data.get(CONF_HISTORY_SYNC, DEFAULT_HISTORY_SYNC))
         cur_rec = opts.get(CONF_HISTORY_RECONCILE_HOURS, data.get(CONF_HISTORY_RECONCILE_HOURS, DEFAULT_HISTORY_RECONCILE_HOURS))
         cur_raw = opts.get(CONF_RAW_HISTORY_DUMP, data.get(CONF_RAW_HISTORY_DUMP, DEFAULT_RAW_HISTORY_DUMP))
@@ -417,9 +403,6 @@ class BM6ProOptionsFlow(OptionsFlow):
                     ),
                     vol.Required(CONF_MAX_CONCURRENT_BLE, default=cur_conc): vol.All(
                         vol.Coerce(int), vol.Range(min=1, max=3)
-                    ),
-                    vol.Required(CONF_OFFLINE_MODE, default=cur_mode): vol.In(
-                        OFFLINE_MODE_OPTIONS
                     ),
                     vol.Required(CONF_HISTORY_SYNC, default=cur_hist): bool,
                     vol.Required(CONF_HISTORY_RECONCILE_HOURS, default=cur_rec): vol.All(

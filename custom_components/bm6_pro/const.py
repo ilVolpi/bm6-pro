@@ -28,7 +28,6 @@ CONF_CUSTOM_V_100 = "custom_v_100"
 CONF_CUSTOM_V_0 = "custom_v_0"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_AWAY_TIMEOUT = "away_timeout"
-CONF_OFFLINE_MODE = "offline_mode"
 CONF_HISTORY_SYNC = "history_sync"
 CONF_HISTORY_RECONCILE_HOURS = "history_reconcile_hours"
 CONF_MAX_CONCURRENT_BLE = "max_concurrent_ble"
@@ -129,17 +128,12 @@ BATTERY_PROFILES = {
 # Note: charging voltage compensation (-0.024 V/°C) does NOT apply to resting OCV.
 OCV_TEMP_COEFF_V_PER_C = 0.0012
 
-OFFLINE_MODE_HOLD = "hold_last"
-OFFLINE_MODE_UNAVAILABLE = "unavailable"
-DEFAULT_OFFLINE_MODE = OFFLINE_MODE_UNAVAILABLE
-
 # Flash history step (verified: 1 sample every 120 seconds -> 30/hour, 720/day)
 HISTORY_STEP_SECONDS = 120
 HISTORY_PROBE_RECORDS = 10
 HISTORY_MANUAL_BUTTON_RECORDS = 80  # Fast (~0.4s) default for the UI Sync Now button
 HISTORY_RETURN_MAX_RECORDS = 65535  # Full uint16 cap (~91 days); firmware auto-clamps to actual flash content
 HISTORY_PROTOCOL_MAX_RECORDS = 65535  # Full uint16 protocol ceiling (0xFFFF = ~91.02 days)
-HISTORY_MAX_RECORDS = HISTORY_RETURN_MAX_RECORDS  # Backward-compatible alias
 HISTORY_MIN_GAP_SECONDS = 600  # Skip startup history dump on routine HA restarts (< 10 min gap)
 HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every received chunk
 HISTORY_MAX_TOTAL_TIMEOUT_S = 120.0  # Upper bound for full uint16 dumps even on weak RSSI
@@ -162,7 +156,6 @@ RAW_DUMP_SCHEMA_VERSION = 1
 RAW_DUMP_PERIODIC_INTERVAL_S = 14 * 86400  # Periodic snapshot every 14 days when raw archive is enabled
 LIVE_CSV_DIR = "bm6_pro_live"  # Stored under HA config dir for high-frequency Live NOW CSV logs
 LIVE_SESSION_SAMPLE_INTERVAL_S = 2.0
-LIVE_SESSION_DURATIONS_MIN = (5, 10, 15, 30, 60, 120, 360, 720, 1440)
 
 # Events & Services
 EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"
