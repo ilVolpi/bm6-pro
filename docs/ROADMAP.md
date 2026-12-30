@@ -5,8 +5,10 @@
 
 ---
 
-## `v0.9.0` — Smart Alerting, Anomaly Detection & Visual Traffic Light
+## `v0.9.0` — Smart Alerting, Return Priority & Visual Traffic Light
 
+- **Priority BLE Queue for Returning Vehicles:**
+  - Give `Away → In Box` return polls priority in the BLE polling queue ahead of routine scheduled background polls (without aborting an in-flight GATT connection), ensuring the garage traffic light and battery status update as fast as possible when a vehicle arrives.
 - **Configurable Anomaly & Action Alerting:**
   - Battery urgency alerts (`Battery Advisory`: `charge_recommended` Yellow, `charge_asap` Red, `damage_risk` Purple) and active rapid drain (`discharging`, ETA `< 24h / 12h`).
   - Engine cranking health alerts (`Cranking Status = degraded` weak CCA on a charged battery, or `low` cranking voltage).
@@ -18,13 +20,22 @@
 
 ---
 
-## `v0.9.x` — Passive BLE / iBeacon Payload Research & Multi-Proxy Scaling
+## `v0.9.x` — SMART Battery & Charging Diagnostics + Multi-Proxy Scaling
 
-- **BM6 iBeacon & Manufacturer Data Reverse-Engineering:**
-  - Inspect raw BLE `service_info.manufacturer_data` / iBeacon (`UUID`, `Major`, `Minor`) frames emitted by BM6 units (which currently cause HA's native `iBeacon Tracker` to create multiple duplicate devices like `BM6 A9B7` when `Major`/`Minor` change).
-  - Determine whether BM6 encodes live voltage, temperature, SoC, or alarm flags inside passive iBeacon/ADV broadcasts (enabling zero-connection passive telemetry updates and/or faster presence detection).
+- **SMART Battery, Alternator & Charger Health Engine:**
+  - Separate and analyze the four distinct electrical regimes using live telemetry (`d15507`), 2-minute flash history (`d15505`), and 100 Hz cranking waveforms (`d15503`):
+    1. **Alternator / Ride Charging (`Away` flash samples + post-crank recovery tail):** Detect undercharging (e.g. `< 13.5 V` during ride / failed alternator-rectifier) and overcharging (e.g. `> 14.8–15.0 V` regulator failure, temperature-aware).
+    2. **External Charger / Maintainer (`In Box` charging without cranking):** Track charge/float cycles and detect abnormal absorption/float voltages or unexpected charger dropouts.
+    3. **True Resting / Parasitic Drain (`In Box` resting after surface-charge guard):** Track temperature-compensated resting voltage and multi-day self-discharge / parasitic drain rate (`mV/day`).
+    4. **Cranking Trend Analysis (`d15503`):** Track min voltage, voltage drop, and temperature-adjusted cranking degradation across the last N starts.
 - **Multi-Proxy Ethernet/PoE Fleet Scaling:**
   - Validate 6–8 vehicles at `scan_interval = 120 s` across 1–2 wired Ethernet/PoE ESPHome Bluetooth Proxies (`interval: 1100ms, window: 1100ms, active: false`) with per-proxy BLE semaphores.
+
+---
+
+## Completed Research & Decisions
+
+- **BM6 iBeacon Frames (`v0.8.4` investigation — closed):** Confirmed BM6 broadcasts static legacy Apple iBeacon frames (`0x004C`, `02 15`, static UUID/Major/Minor) for official mobile app wake-up. No voltage/telemetry is encoded, and Apple Find My / Google Find Hub do not geolocate legacy iBeacons. Direct `PASSIVE` MAC callbacks in `bm6_pro` already provide the fastest possible return detection (`~1–5 s`).
 
 ---
 

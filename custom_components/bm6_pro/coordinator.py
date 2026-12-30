@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 import gzip
 import json
@@ -62,10 +64,21 @@ from .const import (
     ADVISORY_RED_TO_PURPLE_HOURS,
     ADVISORY_UNKNOWN,
     ADVISORY_YELLOW_TO_RED_HOURS,
+    ALERT_ADVISORY_ALL,
+    ALERT_ADVISORY_ASAP_DAMAGE,
+    ALERT_ADVISORY_OFF,
     BATTERY_PROFILES,
     BATTERY_TYPE_CUSTOM,
+    BLE_CONSECUTIVE_ERRORS_ALERT_THRESHOLD,
     BLE_POST_ERROR_COOLDOWN_S,
     BLE_POST_POLL_COOLDOWN_S,
+    BLE_PRIORITY_YIELD_TIMEOUT_S,
+    CONF_ALERT_ADVISORY_LEVEL,
+    CONF_ALERT_BLE_HEALTH,
+    CONF_ALERT_COOLDOWN_HOURS,
+    CONF_ALERT_CRANKING,
+    CONF_ALERT_NOTIFY_SERVICE,
+    CONF_ALERTS_ENABLED,
     CONF_AWAY_TIMEOUT,
     CONF_BATTERY_TYPE,
     CONF_CUSTOM_V_0,
@@ -79,6 +92,12 @@ from .const import (
     CONF_SCAN_INTERVAL,
     CONF_SOC_MODE,
     CRANKING_ARCHIVE_MAX,
+    DEFAULT_ALERT_ADVISORY_LEVEL,
+    DEFAULT_ALERT_BLE_HEALTH,
+    DEFAULT_ALERT_COOLDOWN_HOURS,
+    DEFAULT_ALERT_CRANKING,
+    DEFAULT_ALERT_NOTIFY_SERVICE,
+    DEFAULT_ALERTS_ENABLED,
     DEFAULT_AWAY_TIMEOUT,
     DEFAULT_BATTERY_TYPE,
     DEFAULT_CUSTOM_V_0,
@@ -102,6 +121,7 @@ from .const import (
     DRIFT_SLOW_MIN_SAMPLES,
     DRIFT_SLOW_MIN_SPAN_S,
     DRIFT_SLOW_WINDOW_S,
+    EVENT_ALERT,
     EVENT_CRANKING_RECORDED,
     HISTORY_MANUAL_BUTTON_RECORDS,
     HISTORY_MAX_RETRIES,
@@ -120,6 +140,7 @@ from .const import (
     SHARED_BLE_SEMAPHORE_KEY,
     SOC_MODE_VOLTAGE,
     STORAGE_VERSION,
+    TRAFFIC_LIGHT_RGB,
     UNFILLED_GAP_MAX_ENTRIES,
     UNFILLED_GAP_MIN_SECONDS,
     UNFILLED_GAP_RETENTION_DAYS,
@@ -246,6 +267,43 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                 data.get(CONF_MAX_CONCURRENT_BLE, DEFAULT_MAX_CONCURRENT_BLE),
             )
         )
+        self.alerts_enabled: bool = bool(
+            opts.get(CONF_ALERTS_ENABLED, data.get(CONF_ALERTS_ENABLED, DEFAULT_ALERTS_ENABLED))
+        )
+        self.alert_advisory_level: str = str(
+            opts.get(
+                CONF_ALERT_ADVISORY_LEVEL,
+                data.get(CONF_ALERT_ADVISORY_LEVEL, DEFAULT_ALERT_ADVISORY_LEVEL),
+            )
+        )
+        self.alert_cranking: bool = bool(
+            opts.get(CONF_ALERT_CRANKING, data.get(CONF_ALERT_CRANKING, DEFAULT_ALERT_CRANKING))
+        )
+        self.alert_ble_health: bool = bool(
+            opts.get(
+                CONF_ALERT_BLE_HEALTH,
+                data.get(CONF_ALERT_BLE_HEALTH, DEFAULT_ALERT_BLE_HEALTH),
+            )
+        )
+        self.alert_cooldown_hours: int = max(
+            1,
+            min(
+                168,
+                int(
+                    opts.get(
+                        CONF_ALERT_COOLDOWN_HOURS,
+                        data.get(CONF_ALERT_COOLDOWN_HOURS, DEFAULT_ALERT_COOLDOWN_HOURS),
+                    )
+                ),
+            ),
+        )
+        self.alert_notify_service: str = str(
+            opts.get(
+                CONF_ALERT_NOTIFY_SERVICE,
+                data.get(CONF_ALERT_NOTIFY_SERVICE, DEFAULT_ALERT_NOTIFY_SERVICE),
+            )
+            or ""
+        ).strip()
 
         # Presence & BLE scanner/proxy availability tracking (cold-start safe)
         self._started_monotonic: float = time.monotonic()
@@ -296,6 +354,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self._manual_sync_pending: bool = False
         self._last_poll_skipped_reason: str | None = None
         self._active_poll_phase: str | None = None
+        self._priority_poll_pending: bool = False
+        self._alert_last_sent: dict[str, float] = {}
+        self._alert_last_signature: dict[str, str] = {}
+        self._active_alerts: set[str] = set()
         self.next_poll_at: datetime | None = None
         self._active_manual_sync_task: asyncio.Task[dict[str, Any]] | None = None
         self._active_manual_sync_spec: tuple[int, bool, bool, bool] | None = None
@@ -925,6 +987,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         async def _execute_manual_sync() -> dict[str, Any]:
             async with self._manual_sync_lock:
                 await self._async_load_storage()
+                self._priority_poll_pending = True
                 self._pending_cranking_check = True
                 self._pending_history_window_start = None
                 self._pending_history_is_auto = False
@@ -1017,6 +1080,7 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         self.slow_slope_v_per_h = None
         self.daily_drift_v = None
         self._pending_cranking_check = True
+        self._priority_poll_pending = True
         self._pending_history_force = False
         self._pending_history_import = True
         self._pending_history_overwrite = False
@@ -1200,6 +1264,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
             self.hass.async_create_task(self.async_persist_state())
             self.async_set_updated_data(self.last_valid_telemetry)
+            if self.suspected_stuck_proxy_slot:
+                self.hass.async_create_task(self._async_evaluate_alerts())
 
     def _get_effective_max_concurrent_ble(self) -> int:
         """Return effective per-proxy BLE concurrency (1 if any vehicle enforces serialization)."""
@@ -1255,6 +1321,235 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
         if source not in per_source:
             per_source[source] = asyncio.Semaphore(desired)
         return per_source[source]
+
+    def _get_priority_queue_state(
+        self, sem: asyncio.Semaphore
+    ) -> tuple[set[str], asyncio.Event]:
+        """Return (priority_waiters, drained_event) for a given proxy semaphore."""
+        queues: dict[int, tuple[set[str], asyncio.Event]] = self.hass.data.setdefault(
+            f"{DOMAIN}_ble_priority_queues", {}
+        )
+        key = id(sem)
+        entry = queues.get(key)
+        if entry is None:
+            ev = asyncio.Event()
+            ev.set()
+            entry = (set(), ev)
+            queues[key] = entry
+        return entry
+
+    @asynccontextmanager
+    async def _acquire_ble_semaphore(self, priority: bool) -> AsyncIterator[None]:
+        """Acquire the per-proxy BLE semaphore, letting returning/manual polls jump ahead."""
+        sem = self.get_ble_semaphore()
+        waiters, drained_event = self._get_priority_queue_state(sem)
+        if priority:
+            waiters.add(self.mac)
+            drained_event.clear()
+        try:
+            if not priority:
+                deadline = time.monotonic() + BLE_PRIORITY_YIELD_TIMEOUT_S
+                while waiters and self.mac not in waiters:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    try:
+                        await asyncio.wait_for(
+                            drained_event.wait(), timeout=min(remaining, 5.0)
+                        )
+                    except asyncio.TimeoutError:
+                        continue
+
+            while True:
+                await sem.acquire()
+                if not priority and waiters and self.mac not in waiters:
+                    sem.release()
+                    try:
+                        await asyncio.wait_for(
+                            drained_event.wait(), timeout=BLE_PRIORITY_YIELD_TIMEOUT_S
+                        )
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                break
+
+            try:
+                yield
+            finally:
+                sem.release()
+        finally:
+            if priority:
+                waiters.discard(self.mac)
+                if not waiters:
+                    drained_event.set()
+
+    def get_traffic_light_info(self) -> dict[str, Any]:
+        """Return normalized garage RGB traffic-light state derived from advisory, state & cranking."""
+        advisory, _ = self.compute_battery_advisory()
+        state = self.compute_battery_state()
+        cranking_status = self.compute_cranking_status()
+        if not self.is_in_box or not self.scanner_online:
+            mode = "off"
+        elif state == "charging":
+            mode = "charging"
+        else:
+            mode = advisory
+        return {
+            "mode": mode,
+            "rgb": list(TRAFFIC_LIGHT_RGB.get(mode, TRAFFIC_LIGHT_RGB["unknown"])),
+            "cranking_attention": cranking_status in ("degraded", "low"),
+        }
+
+    async def _async_dispatch_alert(
+        self, alert_kind: str, severity: str, title: str, message: str, signature: str
+    ) -> None:
+        """Create/update HA persistent notification, fire event, and optionally notify mobile."""
+        now_mono = time.monotonic()
+        cooldown_s = self.alert_cooldown_hours * 3600.0
+        prev_mono = self._alert_last_sent.get(alert_kind)
+        prev_sig = self._alert_last_signature.get(alert_kind)
+        if (
+            prev_mono is not None
+            and prev_sig == signature
+            and (now_mono - prev_mono) < cooldown_s
+        ):
+            return
+
+        self._alert_last_sent[alert_kind] = now_mono
+        self._alert_last_signature[alert_kind] = signature
+        self._active_alerts.add(alert_kind)
+
+        notif_id = f"{DOMAIN}_{self._mac_slug}_{alert_kind}"
+        try:
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {"notification_id": notif_id, "title": title, "message": message},
+                blocking=False,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s: persistent_notification create failed: %s", self.log_label, err)
+
+        self.hass.bus.async_fire(
+            EVENT_ALERT,
+            {
+                "mac": self.mac,
+                "vehicle_name": self.vehicle_name,
+                "alert_kind": alert_kind,
+                "severity": severity,
+                "title": title,
+                "message": message,
+            },
+        )
+
+        if self.alert_notify_service:
+            svc = self.alert_notify_service
+            if "." in svc:
+                domain, service = svc.split(".", 1)
+            else:
+                domain, service = "notify", svc
+            try:
+                await self.hass.services.async_call(
+                    domain,
+                    service,
+                    {"title": title, "message": message},
+                    blocking=False,
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("%s: notify service %s.%s failed: %s", self.log_label, domain, service, err)
+
+    async def _async_dismiss_alert(self, alert_kind: str) -> None:
+        """Dismiss an active persistent notification when the condition clears."""
+        if alert_kind not in self._active_alerts:
+            return
+        self._active_alerts.discard(alert_kind)
+        self._alert_last_signature.pop(alert_kind, None)
+        notif_id = f"{DOMAIN}_{self._mac_slug}_{alert_kind}"
+        try:
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "dismiss",
+                {"notification_id": notif_id},
+                blocking=False,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s: persistent_notification dismiss failed: %s", self.log_label, err)
+
+    async def _async_evaluate_alerts(self) -> None:
+        """Evaluate battery advisory, cranking health and BLE/proxy health alerts."""
+        if not self.alerts_enabled:
+            for kind in list(self._active_alerts):
+                await self._async_dismiss_alert(kind)
+            return
+
+        # 1. Battery Advisory alerts
+        advisory, reasons = self.compute_battery_advisory()
+        state = self.compute_battery_state()
+        if self.alert_advisory_level == ALERT_ADVISORY_OFF:
+            await self._async_dismiss_alert("battery")
+        else:
+            trigger_levels = (
+                (ADVISORY_CHARGE_RECOMMENDED, ADVISORY_CHARGE_ASAP, ADVISORY_DAMAGE_RISK)
+                if self.alert_advisory_level == ALERT_ADVISORY_ALL
+                else (ADVISORY_CHARGE_ASAP, ADVISORY_DAMAGE_RISK)
+            )
+            if state != "charging" and advisory in trigger_levels:
+                v25 = self.get_compensated_voltage()
+                v_str = f"{v25:.2f} V @ 25°C" if v25 is not None else "n/a"
+                reason_str = ", ".join(reasons) if reasons else advisory
+                await self._async_dispatch_alert(
+                    "battery",
+                    advisory,
+                    f"BM6 Pro — {self.vehicle_name}: {advisory.replace('_', ' ').title()}",
+                    f"Battery voltage {v_str} ({reason_str}). Connect charger.",
+                    signature=advisory,
+                )
+            elif advisory == ADVISORY_OK or state == "charging":
+                await self._async_dismiss_alert("battery")
+
+        # 2. Cranking health alerts
+        crank_status = self.compute_cranking_status()
+        if self.alert_cranking and crank_status in ("degraded", "low") and self.last_cranking is not None:
+            sig = f"{crank_status}:{self.last_cranking.signature()}"
+            await self._async_dispatch_alert(
+                "cranking",
+                crank_status,
+                f"BM6 Pro — {self.vehicle_name}: Cranking {crank_status.title()}",
+                (
+                    f"Last engine start dipped to {self.last_cranking.cranking_voltage:.2f} V "
+                    f"({self.last_cranking.cranking_duration_ms} ms, status={crank_status})."
+                ),
+                signature=sig,
+            )
+        elif not self.alert_cranking or crank_status == "normal":
+            await self._async_dismiss_alert("cranking")
+
+        # 3. BLE & Proxy health alerts
+        if self.alert_ble_health and self.suspected_stuck_proxy_slot:
+            await self._async_dispatch_alert(
+                "ble_health",
+                "warning",
+                f"BM6 Pro — {self.vehicle_name}: Suspected Stuck BLE Proxy Slot",
+                (
+                    f"Vehicle went away shortly after a BLE disconnect error "
+                    f"({self.last_connect_error or 'disconnected'}) on scanner "
+                    f"{self.last_scanner_source or 'unknown'}. Check/reload the ESPHome Bluetooth Proxy."
+                ),
+                signature="stuck_slot",
+            )
+        elif self.alert_ble_health and self.consecutive_errors >= BLE_CONSECUTIVE_ERRORS_ALERT_THRESHOLD:
+            await self._async_dispatch_alert(
+                "ble_health",
+                "warning",
+                f"BM6 Pro — {self.vehicle_name}: Repeated BLE Connection Errors",
+                (
+                    f"{self.consecutive_errors} consecutive BLE poll errors "
+                    f"(last: {self.last_connect_error or 'unknown'}, scanner={self.last_scanner_source or 'unknown'})."
+                ),
+                signature=f"errors:{self.consecutive_errors >= BLE_CONSECUTIVE_ERRORS_ALERT_THRESHOLD}",
+            )
+        elif not self.alert_ble_health or (not self.suspected_stuck_proxy_slot and self.consecutive_errors == 0):
+            await self._async_dismiss_alert("ble_health")
 
     async def _async_update_data(self) -> BM6Telemetry | None:
         """Execute GATT polling controlled by the per-proxy BLE concurrency semaphore."""
@@ -1335,8 +1630,10 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
         self._poll_done_event.clear()
         self._active_poll_phase = "queued"
+        use_priority = self._priority_poll_pending or self._manual_sync_pending
+        self._priority_poll_pending = False
         try:
-            async with self.get_ble_semaphore():
+            async with self._acquire_ble_semaphore(priority=use_priority):
                 self._active_poll_phase = "polling"
                 # Refresh BLEDevice right after acquiring semaphore in case a better proxy appeared
                 fresh_dev = bluetooth.async_ble_device_from_address(
@@ -1463,6 +1760,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
                         self.last_scanner_source,
                         err,
                     )
+                    if self.consecutive_errors >= BLE_CONSECUTIVE_ERRORS_ALERT_THRESHOLD:
+                        await self._async_evaluate_alerts()
                     if self.last_valid_telemetry is not None:
                         return self.last_valid_telemetry
                     raise UpdateFailed(f"Error reading {self.vehicle_name}: {err}") from err
@@ -1650,6 +1949,8 @@ class BM6ProCoordinator(DataUpdateCoordinator[BM6Telemetry | None]):
 
             if seq_started > self._last_completed_history_seq:
                 self._last_completed_history_seq = seq_started
+
+            await self._async_evaluate_alerts()
 
             # Throttled periodic checkpoint of last_seen (every 30 min) so even an unclean crash
             # never triggers a multi-hour false startup backfill.

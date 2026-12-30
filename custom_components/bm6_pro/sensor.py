@@ -247,9 +247,13 @@ class BM6BatteryAdvisorySensor(BM6BaseSensor):
     def extra_state_attributes(self) -> dict[str, Any]:
         advisory, reasons = self.coordinator.compute_battery_advisory()
         thresholds = self.coordinator.get_advisory_thresholds()
+        tl = self.coordinator.get_traffic_light_info()
         return {
             "advisory": advisory,
             "level_color": ADVISORY_COLORS.get(advisory, "unknown"),
+            "traffic_light_mode": tl["mode"],
+            "traffic_light_rgb": tl["rgb"],
+            "cranking_attention": tl["cranking_attention"],
             "reasons": reasons,
             "compensated_voltage_25c": self.coordinator.get_compensated_voltage(),
             "charge_threshold_25c": thresholds["charge"],
