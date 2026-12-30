@@ -597,11 +597,12 @@ def _merge_5min_with_flash(
     changed = False
     for b_ms, vals in buckets.items():
         existing = by_bucket.get(b_ms)
-        # Fill missing bucket, or upgrade flat synthetic hold_last bucket when flash shows variation
-        if existing is None or (len(vals) >= 2 and existing["min"] == existing["max"] and min(vals) != max(vals)):
+        flash_mean = round(sum(vals) / len(vals), 3)
+        # Fill missing bucket, or replace synthetic flat hold_last bucket with real BM6 flash data
+        if existing is None or (existing["min"] == existing["max"] and abs(existing["mean"] - flash_mean) >= 0.015):
             by_bucket[b_ms] = {
                 "t": b_ms,
-                "mean": round(sum(vals) / len(vals), 3),
+                "mean": flash_mean,
                 "min": min(vals),
                 "max": max(vals),
             }
