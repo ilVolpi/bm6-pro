@@ -502,6 +502,116 @@ def _extract_raw_points_and_gaps(
     return points, raw_gaps
 
 
+def _fill_raw_gaps_with_flash(
+    points: list[dict[str, Any]],
+    raw_gaps: list[dict[str, Any]],
+    flash_samples: list[tuple[int, float]],
+    window_start_ms: int,
+    window_end_ms: int,
+    cutoff_ms: int | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Backfill raw 'unavailable' gaps AND >10m hold_last jumps in <=6h charts using cached 2-min flash."""
+    if not flash_samples:
+        return points, raw_gaps
+
+    eff_end = min(window_end_ms, cutoff_ms) if cutoff_ms is not None else window_end_ms
+    flash_pts = [
+        (ts_s * 1000, v)
+        for ts_s, v in flash_samples
+        if window_start_ms <= ts_s * 1000 <= eff_end
+    ]
+    if not flash_pts:
+        return points, raw_gaps
+
+    added_pts: list[dict[str, Any]] = []
+    remaining_gaps: list[dict[str, Any]] = []
+    for g in raw_gaps:
+        gs, ge = g["start_ms"], g["end_ms"]
+        in_gap = [(t, v) for t, v in flash_pts if gs <= t <= ge]
+        if not in_gap:
+            remaining_gaps.append(g)
+            continue
+        for t, v in in_gap:
+            added_pts.append({"t": t, "mean": v, "min": v, "max": v})
+        # Preserve only uncovered sub-gaps >= 10 minutes
+        if in_gap[0][0] - gs >= 600_000:
+            remaining_gaps.append({"start_ms": gs, "end_ms": in_gap[0][0], "reason": g["reason"]})
+        for i in range(1, len(in_gap)):
+            if in_gap[i][0] - in_gap[i - 1][0] >= 600_000:
+                remaining_gaps.append(
+                    {"start_ms": in_gap[i - 1][0], "end_ms": in_gap[i][0], "reason": g["reason"]}
+                )
+        if ge - in_gap[-1][0] >= 600_000:
+            remaining_gaps.append({"start_ms": in_gap[-1][0], "end_ms": ge, "reason": g["reason"]})
+
+    # Also fill >10m silent spans between consecutive raw points (e.g. hold_last while Away)
+    for i in range(1, len(points)):
+        t_prev = points[i - 1]["t"]
+        t_cur = points[i]["t"]
+        if t_cur - t_prev > 600_000:
+            for t, v in flash_pts:
+                if t_prev < t < t_cur:
+                    added_pts.append({"t": t, "mean": v, "min": v, "max": v})
+
+    if not added_pts:
+        return points, remaining_gaps
+
+    by_t: dict[int, dict[str, Any]] = {p["t"]: p for p in points}
+    for p in added_pts:
+        by_t.setdefault(p["t"], p)
+    merged_pts = sorted(by_t.values(), key=lambda p: p["t"])
+    return merged_pts, remaining_gaps
+
+
+def _merge_5min_with_flash(
+    points: list[dict[str, Any]],
+    flash_samples: list[tuple[int, float]],
+    window_start_ms: int,
+    window_end_ms: int,
+    cutoff_ms: int | None,
+    active_gaps: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Fill missing (or replace flat hold_last) 5-minute buckets in 12h/24h charts using 2-min flash."""
+    if not flash_samples:
+        return points
+    eff_end = min(window_end_ms, cutoff_ms) if cutoff_ms is not None else window_end_ms
+    buckets: dict[int, list[float]] = {}
+    for ts_s, v in flash_samples:
+        t_ms = ts_s * 1000
+        if t_ms < window_start_ms or t_ms > eff_end:
+            continue
+        b_ms = (t_ms // 300_000) * 300_000
+        if active_gaps and any(
+            b_ms >= g["raw_start_ms"] and (b_ms + 300_000) <= g["raw_end_ms"]
+            for g in active_gaps
+        ):
+            continue
+        buckets.setdefault(b_ms, []).append(v)
+
+    if not buckets:
+        return points
+
+    by_bucket: dict[int, dict[str, Any]] = {
+        (p["t"] // 300_000) * 300_000: p for p in points
+    }
+    changed = False
+    for b_ms, vals in buckets.items():
+        existing = by_bucket.get(b_ms)
+        flash_mean = round(sum(vals) / len(vals), 3)
+        # Fill missing bucket, or replace synthetic flat hold_last bucket with real BM6 flash data
+        if existing is None or (existing["min"] == existing["max"] and abs(existing["mean"] - flash_mean) >= 0.015):
+            by_bucket[b_ms] = {
+                "t": b_ms,
+                "mean": flash_mean,
+                "min": min(vals),
+                "max": max(vals),
+            }
+            changed = True
+    if changed:
+        return sorted(by_bucket.values(), key=lambda p: p["t"])
+    return points
+
+
 @websocket_api.websocket_command({vol.Required("type"): "bm6_pro/dashboard"})
 @websocket_api.async_response
 async def ws_bm6_dashboard(
@@ -512,7 +622,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, poll countdown, and cranking data."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.4"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.9.0"))
     connection.send_result(
         msg["id"],
         {
@@ -667,6 +777,14 @@ async def ws_bm6_history(
                 active_gaps=active_gaps,
             )
             if len(raw_pts) >= 2:
+                raw_pts, raw_gaps = _fill_raw_gaps_with_flash(
+                    raw_pts,
+                    raw_gaps,
+                    coord.recent_flash_samples,
+                    window_start_ms=window_start_ms,
+                    window_end_ms=window_end_ms,
+                    cutoff_ms=cutoff_ms,
+                )
                 points = raw_pts
                 extra_gaps = raw_gaps
                 period_used = "raw"
@@ -788,6 +906,15 @@ async def ws_bm6_history(
                         "min": round(float(min_v), 3),
                         "max": round(float(max_v), 3),
                     }
+                )
+            if period_used == "5minute" and coord.recent_flash_samples:
+                points = _merge_5min_with_flash(
+                    points,
+                    coord.recent_flash_samples,
+                    window_start_ms=window_start_ms,
+                    window_end_ms=window_end_ms,
+                    cutoff_ms=cutoff_ms,
+                    active_gaps=active_gaps,
                 )
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("%s: recorder history query error: %s", coord.log_label, err)

@@ -1,0 +1,80 @@
+blueprint:
+  name: BM6 Pro — Battery Visual Traffic Light
+  description: >
+    Drives an RGB status LED (such as an ESPHome WS2812B / NeoPixel light)
+    from a BM6 Pro Battery Advisory entity: Green (OK), Blue (Charging),
+    Yellow (Charge Recommended), Red (Charge ASAP), Purple (Damage Risk),
+    and Off when the vehicle is Away or scanner is offline.
+  domain: automation
+  input:
+    advisory_entity:
+      name: BM6 Pro Battery Advisory Sensor
+      description: Select the vehicle's `sensor.<vehicle>_battery_advisory` entity.
+      selector:
+        entity:
+          domain: sensor
+          integration: bm6_pro
+    light_entity:
+      name: Traffic Light RGB LED
+      description: Select the RGB `light.*` entity (e.g. ESPHome WS2812B status LED).
+      selector:
+        entity:
+          domain: light
+    brightness_pct:
+      name: LED Brightness (%)
+      description: Brightness percentage when the traffic light is active.
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 100
+          unit_of_measurement: "%"
+    turn_off_when_away:
+      name: Turn off LED when vehicle is Away
+      description: Automatically turn off the LED when the vehicle leaves BLE range.
+      default: true
+      selector:
+        boolean: {}
+    pulse_on_cranking_attention:
+      name: Pulse LED on Weak / Degraded Cranking
+      description: Apply a slow pulse effect (if supported by the light) when Cranking Status is degraded or low.
+      default: false
+      selector:
+        boolean: {}
+
+mode: restart
+max_exceeded: silent
+
+trigger:
+  - platform: state
+    entity_id: !input advisory_entity
+  - platform: homeassistant
+    event: start
+
+variables:
+  adv_entity: !input advisory_entity
+  led_entity: !input light_entity
+  led_brightness: !input brightness_pct
+  off_when_away: !input turn_off_when_away
+  pulse_crank: !input pulse_on_cranking_attention
+  tl_mode: "{{ state_attr(adv_entity, 'traffic_light_mode') | default('unknown') }}"
+  tl_rgb: "{{ state_attr(adv_entity, 'traffic_light_rgb') | default([80, 80, 80]) }}"
+  crank_attn: "{{ state_attr(adv_entity, 'cranking_attention') | default(false) }}"
+
+action:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ off_when_away and tl_mode == 'off' }}"
+        sequence:
+          - service: light.turn_off
+            target:
+              entity_id: !input light_entity
+    default:
+      - service: light.turn_on
+        target:
+          entity_id: !input light_entity
+        data:
+          rgb_color: "{{ tl_rgb }}"
+          brightness_pct: "{{ led_brightness }}"
+          effect: "{{ 'pulse' if (pulse_crank and crank_attn) else 'none' }}"

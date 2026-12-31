@@ -14,7 +14,6 @@
           "scan_interval": "Intervallo polling in portata (secondi)",
           "away_timeout": "Timeout assenza per Fuori portata (secondi)",
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
-          "offline_mode": "Comportamento quando Fuori portata",
           "history_sync": "Scarica storico offline al rientro"
         }
       },
@@ -48,10 +47,15 @@
           "scan_interval": "Intervallo polling in portata (secondi)",
           "away_timeout": "Timeout assenza per Fuori portata (secondi)",
           "max_concurrent_ble": "Connessioni BLE contemporanee (1-3)",
-          "offline_mode": "Comportamento quando Fuori portata",
           "history_sync": "Scarica storico offline al rientro",
           "history_reconcile_hours": "Riallinea automaticamente storico LTS con flash BM6 ogni N ore (0 = off, 1-24)",
-          "raw_history_dump": "Archivia dump flash grezzi (.json.gz fuori da /www/)"
+          "raw_history_dump": "Archivia dump flash grezzi (.json.gz fuori da /www/)",
+          "alerts_enabled": "Abilita avvisi anomalie e batteria",
+          "alert_advisory_level": "Soglia avvisi Battery Advisory (off / asap_and_damage / all_warnings)",
+          "alert_cranking": "Avvisa su avviamento debole o degradato",
+          "alert_ble_health": "Avvisa su slot proxy BLE bloccato / errori ripetuti",
+          "alert_cooldown_hours": "Intervallo minimo tra promemoria avvisi (ore, 1-168)",
+          "alert_notify_service": "Servizio notify opzionale (es. notify.mobile_app_telefono)"
         },
         "description": "Veicolo: **{name}** — MAC: `{mac}`. Per sostituire il MAC del BM6 mantenendo lo storico, usa l'azione Riconfigura dal menu dell'integrazione."
       }

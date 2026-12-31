@@ -28,11 +28,16 @@ CONF_CUSTOM_V_100 = "custom_v_100"
 CONF_CUSTOM_V_0 = "custom_v_0"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_AWAY_TIMEOUT = "away_timeout"
-CONF_OFFLINE_MODE = "offline_mode"
 CONF_HISTORY_SYNC = "history_sync"
 CONF_HISTORY_RECONCILE_HOURS = "history_reconcile_hours"
 CONF_MAX_CONCURRENT_BLE = "max_concurrent_ble"
 CONF_RAW_HISTORY_DUMP = "raw_history_dump"
+CONF_ALERTS_ENABLED = "alerts_enabled"
+CONF_ALERT_ADVISORY_LEVEL = "alert_advisory_level"
+CONF_ALERT_CRANKING = "alert_cranking"
+CONF_ALERT_BLE_HEALTH = "alert_ble_health"
+CONF_ALERT_COOLDOWN_HOURS = "alert_cooldown_hours"
+CONF_ALERT_NOTIFY_SERVICE = "alert_notify_service"
 
 # Defaults
 DEFAULT_SCAN_INTERVAL = 300  # 5 minutes default to avoid proxy contention
@@ -43,6 +48,20 @@ DEFAULT_RAW_HISTORY_DUMP = False  # Opt-in compressed raw d15505 dump archive
 DEFAULT_MAX_CONCURRENT_BLE = 1  # Serialized BLE default to prevent ESP32 Bluetooth Proxy contention
 DEFAULT_CUSTOM_V_100 = 12.89
 DEFAULT_CUSTOM_V_0 = 11.90
+DEFAULT_ALERTS_ENABLED = True
+ALERT_ADVISORY_OFF = "off"
+ALERT_ADVISORY_ASAP_DAMAGE = "asap_and_damage"
+ALERT_ADVISORY_ALL = "all_warnings"
+ALERT_ADVISORY_LEVEL_OPTIONS = [
+    ALERT_ADVISORY_OFF,
+    ALERT_ADVISORY_ASAP_DAMAGE,
+    ALERT_ADVISORY_ALL,
+]
+DEFAULT_ALERT_ADVISORY_LEVEL = ALERT_ADVISORY_ASAP_DAMAGE
+DEFAULT_ALERT_CRANKING = True
+DEFAULT_ALERT_BLE_HEALTH = True
+DEFAULT_ALERT_COOLDOWN_HOURS = 24
+DEFAULT_ALERT_NOTIFY_SERVICE = ""
 
 # Battery types (matching original BM6 app profiles)
 BATTERY_TYPE_LEAD_ACID = "lead_acid"
@@ -129,17 +148,12 @@ BATTERY_PROFILES = {
 # Note: charging voltage compensation (-0.024 V/°C) does NOT apply to resting OCV.
 OCV_TEMP_COEFF_V_PER_C = 0.0012
 
-OFFLINE_MODE_HOLD = "hold_last"
-OFFLINE_MODE_UNAVAILABLE = "unavailable"
-DEFAULT_OFFLINE_MODE = OFFLINE_MODE_UNAVAILABLE
-
 # Flash history step (verified: 1 sample every 120 seconds -> 30/hour, 720/day)
 HISTORY_STEP_SECONDS = 120
 HISTORY_PROBE_RECORDS = 10
 HISTORY_MANUAL_BUTTON_RECORDS = 80  # Fast (~0.4s) default for the UI Sync Now button
 HISTORY_RETURN_MAX_RECORDS = 65535  # Full uint16 cap (~91 days); firmware auto-clamps to actual flash content
 HISTORY_PROTOCOL_MAX_RECORDS = 65535  # Full uint16 protocol ceiling (0xFFFF = ~91.02 days)
-HISTORY_MAX_RECORDS = HISTORY_RETURN_MAX_RECORDS  # Backward-compatible alias
 HISTORY_MIN_GAP_SECONDS = 600  # Skip startup history dump on routine HA restarts (< 10 min gap)
 HISTORY_INACTIVITY_TIMEOUT_S = 3.5  # Inter-packet watchdog reset on every received chunk
 HISTORY_MAX_TOTAL_TIMEOUT_S = 120.0  # Upper bound for full uint16 dumps even on weak RSSI
@@ -162,12 +176,27 @@ RAW_DUMP_SCHEMA_VERSION = 1
 RAW_DUMP_PERIODIC_INTERVAL_S = 14 * 86400  # Periodic snapshot every 14 days when raw archive is enabled
 LIVE_CSV_DIR = "bm6_pro_live"  # Stored under HA config dir for high-frequency Live NOW CSV logs
 LIVE_SESSION_SAMPLE_INTERVAL_S = 2.0
-LIVE_SESSION_DURATIONS_MIN = (5, 10, 15, 30, 60, 120, 360, 720, 1440)
 
 # Events & Services
 EVENT_CRANKING_RECORDED = "bm6_pro_cranking_recorded"
+EVENT_ALERT = "bm6_pro_alert"
 SERVICE_GET_CRANKING_HISTORY = "get_cranking_history"
 SERVICE_SYNC_NOW = "sync_now"
+
+# Priority BLE queue safety bound (seconds a routine poll waits for priority waiters)
+BLE_PRIORITY_YIELD_TIMEOUT_S = 30.0
+BLE_CONSECUTIVE_ERRORS_ALERT_THRESHOLD = 3
+
+# Visual Traffic Light RGB presets (0..255) for garage RGB LEDs (e.g. WS2812B)
+TRAFFIC_LIGHT_RGB = {
+    "off": [0, 0, 0],
+    "charging": [0, 110, 255],
+    "ok": [0, 220, 40],
+    "charge_recommended": [255, 170, 0],
+    "charge_asap": [255, 20, 0],
+    "damage_risk": [180, 0, 255],
+    "unknown": [80, 80, 80],
+}
 
 # 4-Level Traffic-Light Battery Advisory states (strictly charge/damage urgency, separate from SoH/Cranking)
 ADVISORY_OK = "ok"  # Green: Normal
