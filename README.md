@@ -6,7 +6,7 @@
 
 A local Bluetooth Low Energy (BLE) custom integration and built-in dashboard for **BM6 12V Battery Monitors** in Home Assistant, designed for multi-vehicle setups and ESP32/ESP32-S3 Bluetooth Proxies.
 
-> **Release (`v0.8.4`):** Adds **Two-Phase Full Flash History Report & Merge/Overwrite** (`Full History` modal + `Sync Full History` diagnostic button), configurable **Auto-Reconcile LTS History (`0–24 h`)**, and dedicated **Live NOW** time-bounded GATT streaming (`5 min – 24 h`) with CSV logging and live UI sparkline — building on `v0.8.2` BLE proxy hardening, the mobile-responsive `BM6 Pro` sidebar dashboard, native HA Device Triggers, and the official multi-vehicle alert Blueprint. Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
+> **Release (`v0.9.0`):** Adds **Priority BLE Return Queue** (`Away → In Box`), **Smart Alerting with Cooldown & Auto-Dismissal**, **Visual Traffic Light Attributes & Blueprint** (`battery_traffic_light.yaml`), **48h 2-Min Flash Cache for Chart Gap-Filling**, and removes legacy `offline_mode` (`hold_last`) — building on `v0.8.4` (`Live NOW` CSV streaming, `Full History` two-phase sync, and BLE proxy hardening). Please report hardware quirks, firmware variants, or UI issues via [GitHub Issues](https://github.com/ilVolpi/bm6-pro/issues).
 
 ---
 

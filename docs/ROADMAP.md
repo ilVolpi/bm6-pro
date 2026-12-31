@@ -1,11 +1,11 @@
 # BM6 Pro — Product Roadmap
 
-> **Current Release:** `v0.8.4` (`main`)
+> **Current Release:** `v0.9.0` (`main`)
 > **Versioning Policy:** Semantic Versioning (`MAJOR.MINOR.HOTFIX`). Active development happens on `dev`; releases are merged to `main` and published as tagged GitHub Releases (`vX.Y.Z`) for HACS.
 
 ---
 
-## `v0.9.0` — Smart Alerting, Return Priority & Visual Traffic Light
+## `v0.9.0` — Smart Alerting, Return Priority & Visual Traffic Light (Released)
 
 - **Priority BLE Queue for Returning Vehicles:**
   - Give `Away → In Box` return polls priority in the BLE polling queue ahead of routine scheduled background polls (without aborting an in-flight GATT connection), ensuring the garage traffic light and battery status update as fast as possible when a vehicle arrives.

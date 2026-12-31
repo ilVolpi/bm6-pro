@@ -2,6 +2,15 @@
 
 All notable changes to **BM6 Pro Battery Monitor** are documented in this file.
 
+## [0.9.0] - 2026-12-31
+### Added
+- **Priority BLE Return Queue (`coordinator.py`):** Prioritizes `Away → In Box` return polls in the BLE queue ahead of routine scheduled background polls without aborting in-flight GATT connections.
+- **Smart Alerting & Auto-Dismissal (`coordinator.py`, `config_flow.py`, `const.py`, `strings.json`, `translations/`):** Added configurable alerting with cooldowns, escalation, and automatic notification dismissal on return to `OK` (covering battery advisory levels, cranking health, and BLE/proxy health including `suspected_stuck_proxy_slot`).
+- **Visual Traffic Light Attributes & Blueprint (`coordinator.py`, `sensor.py`, `blueprints/automation/bm6_pro/battery_traffic_light.yaml`):** Exposed traffic-light state attributes and added the companion `battery_traffic_light.yaml` Home Assistant Blueprint for RGB status indicators.
+- **48h 2-Min Flash Cache for Chart Gap-Filling (`coordinator.py`, `frontend.py`):** Caches 48 hours of 2-minute `d15505` flash samples in `.storage/` to fill `1h`–`24h` chart gaps and flat 5-minute buckets in `bm6_pro/history`.
+### Removed
+- **Legacy `offline_mode` (`hold_last`) (`config_flow.py`, `const.py`, `coordinator.py`, `sensor.py`, `strings.json`, `translations/`):** Removed the deprecated `hold_last` option so Home Assistant Recorder / Long-Term Statistics strictly store real measurements.
+
 ## [0.8.4] - 2026-12-28
 ### Added
 - **Dedicated `Live NOW` GATT Streaming Mode & CSV Export (`bm6_protocol.py`, `coordinator.py`, `frontend.py`, `bm6-pro-panel.js`):**

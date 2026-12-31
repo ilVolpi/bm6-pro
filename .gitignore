@@ -229,6 +229,11 @@ desktop.ini
 
 # Home Assistant & BM6 sensitive/binary artifacts (safety net)
 .storage/
+secrets.yaml
+.env
+.env.*
+bm6_pro_dumps/
+bm6_pro_live/
 *.pcap
 *.pcapng
 *.json.gz

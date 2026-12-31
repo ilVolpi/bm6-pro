@@ -622,7 +622,7 @@ async def ws_bm6_dashboard(
     """Return structured live, advisory, threshold, poll countdown, and cranking data."""
     coords = _get_coordinators(hass)
     vehicles = [await _serialize_vehicle(hass, c) for c in coords]
-    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.8.4"))
+    version = str(hass.data.get(DOMAIN, {}).get("_version", "0.9.0"))
     connection.send_result(
         msg["id"],
         {
